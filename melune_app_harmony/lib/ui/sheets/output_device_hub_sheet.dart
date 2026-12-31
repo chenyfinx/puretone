@@ -1,28 +1,30 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:melune_v3/models/music_models.dart';
-import 'package:melune_v3/services/kugou/kugou_api.dart';
+import 'package:melune_v3/services/desktop/desktop_window_bridge.dart';
+import 'package:melune_v3/services/i18n/melune_i18n.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/sync/melune_connect_service.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
 import 'package:melune_v3/ui/apple/apple_icons.dart';
-import 'package:melune_v3/ui/sheets/audio_effect_sheet.dart';
 import 'package:melune_v3/ui/sheets/dlna_cast_sheet.dart';
 import 'package:melune_v3/ui/sheets/melune_connect_sheet.dart';
+import 'package:melune_v3/ui/widgets/melune_widgets.dart';
 import 'package:prism_ui/prism_ui.dart';
 
-/// Apple Control Center AirPlay Minimal Device Radar:
-/// - Deferred 220ms network discovery so the sheet glides open at 120Hz with zero stutter.
-/// - Top Current Output Hero (active speaker/USB DAC/DLNA + sample rate + 1-tap USB 直通).
-/// - Unified Nearby Castable Devices Radar (LAN MELUNE peers + DLNA TVs & speakers).
-/// - Bottom compact dual actions: `扫码连接设备` (real ZXing scanner) & `接力与 NAS`.
+/// Clean, Focused MELUNE Connect 2.0 Device Handoff & Output Sheet:
+/// - 100% centered on MELUNE Multi-Device Relay (Phone <-> PC <-> Tablet <-> TV).
+/// - Zero confusing Audio Quality / USB DAC / AudioFX clutter!
+/// - Auto-wakes bidirectional LAN responder + ephemeral UDP radar scan on open.
+/// - Single understated secondary row at the bottom for DLNA TV / Speaker casting.
 Future<void> showOutputDeviceHubSheet(BuildContext context) {
   final app = MeluneAppScope.of(context);
   return showSheet<void>(
     context: context,
-    props: const SheetProps(detents: [0.64, 0.86]),
+    props: const SheetProps(detents: [0.68, 0.88]),
     builder: (ctx) => MeluneAppScope(
       state: app,
       child: const _OutputDeviceHubSheet(),
@@ -40,19 +42,21 @@ class _OutputDeviceHubSheet extends StatefulWidget {
 class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
   final MeluneConnectService _connect = MeluneConnectService.instance;
   bool _scanning = false;
-  bool _castingBusy = false;
-  List<DlnaDeviceItem> _dlnaDevices = const [];
+  bool _scrubbingRemote = false;
+  double _remoteScrubRatio = 0;
+  bool _draggingRemoteVol = false;
+  double _remoteVolDraft = 0.8;
+  double _preMuteRemoteVol = 0.8;
 
   @override
   void initState() {
     super.initState();
     _connect.addListener(_onUpdate);
-    // Defer LAN & SSDP discovery until sheet entrance settles for 120fps opening
-    Future.delayed(const Duration(milliseconds: 220), () {
+    Future.delayed(const Duration(milliseconds: 180), () async {
       if (!mounted) return;
       final app = MeluneAppScope.of(context);
-      unawaited(_connect.bindApp(app));
-      unawaited(_scanNearby());
+      await _connect.ensureHostReadyForDiscovery(app);
+      if (mounted) unawaited(_scanNearby());
     });
   }
 
@@ -62,17 +66,10 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
 
   Future<void> _scanNearby() async {
     if (_scanning) return;
+    final app = MeluneAppScope.of(context);
     setState(() => _scanning = true);
     try {
-      final results = await Future.wait<dynamic>([
-        _connect.discoverPeers(),
-        MeluneNativePlayer.instance.dlnaStartDiscovery(timeoutMs: 3000),
-      ]);
-      if (!mounted) return;
-      final foundDlna = results[1] as List<DlnaDeviceItem>;
-      if (foundDlna.isNotEmpty) {
-        setState(() => _dlnaDevices = foundDlna);
-      }
+      await _connect.discoverPeers(app: app);
     } finally {
       if (mounted) setState(() => _scanning = false);
     }
@@ -86,50 +83,31 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
     app.showToast(res.message);
   }
 
-  Future<void> _castToDlna(MeluneAppState app, DlnaDeviceItem device) async {
-    if (_castingBusy) return;
-    final song = app.currentSong;
-    if (song == null) {
-      app.showToast('请先播放一首歌曲再投屏');
-      return;
+  IconData _platformIcon(String platform, [String deviceName = '']) {
+    final p = '${platform.trim()} ${deviceName.trim()}'.toLowerCase();
+    if (p.contains('tv') || p.contains('leanback') || p.contains('电视')) {
+      return CupertinoIcons.tv;
     }
-    if (song.isLocal) {
-      app.showToast('暂仅支持将在线/云盘曲目直投至 DLNA 设备');
-      return;
+    if (p.contains('car') || p.contains('auto') || p.contains('车机')) {
+      return CupertinoIcons.car_detailed;
     }
-    setState(() => _castingBusy = true);
-    try {
-      ResolvedPlayStream? st;
-      if (song.isCloud) {
-        st = await KugouApi.instance.getCloudSongUrl(song);
-      }
-      st ??= await KugouApi.instance.resolveSongStream(song, app.preferredQuality);
-      st ??= await app.pluginHub.resolveAudioFromPlugins(song, app.preferredQuality);
-      if (st == null || st.url.isEmpty) {
-        app.showToast('无法解析音频直链，请稍后重试');
-        return;
-      }
-      final res = await MeluneNativePlayer.instance.dlnaCastTrack(
-        udn: device.udn,
-        url: st.url,
-        song: song,
-        headers: st.headers,
-        isTrial: st.isTrial,
-      );
-      app.showToast(
-        res.ok
-            ? '已投屏至「${device.name}」'
-            : (res.error.isNotEmpty ? res.error : '投屏失败'),
-      );
-    } finally {
-      if (mounted) setState(() => _castingBusy = false);
+    if (p.contains('tablet') || p.contains('ipad') || p.contains('平板')) {
+      return CupertinoIcons.device_laptop;
     }
+    if (p.contains('mac')) return CupertinoIcons.device_laptop;
+    if (p.contains('win') ||
+        p.contains('linux') ||
+        p.contains('desktop') ||
+        p.contains('pc') ||
+        p.contains('电脑')) {
+      return CupertinoIcons.desktopcomputer;
+    }
+    return CupertinoIcons.device_phone_portrait;
   }
 
   @override
   void dispose() {
     _connect.removeListener(_onUpdate);
-    MeluneNativePlayer.instance.dlnaStopDiscovery();
     super.dispose();
   }
 
@@ -137,37 +115,39 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
   Widget build(BuildContext context) {
     final app = MeluneAppScope.of(context);
     final accent = ApplePalette.accent(context);
-    final usbActive = app.exclusiveAudioStatus['active'] == true;
-    final usbName = (app.exclusiveAudioStatus['deviceName'] ?? '').toString();
-    final usbRate = (app.exclusiveAudioStatus['sampleRate'] as num?)?.toInt() ?? 0;
+    final song = app.currentSong;
+    final isMobileOs = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+    final isWindowsPc = DesktopWindowBridge.instance.isWindowsDesktop;
     final dlnaCasting = app.dlnaState['casting'] == true;
     final dlnaName = (app.dlnaState['deviceName'] ?? '').toString();
 
-    final mergedDlna = <DlnaDeviceItem>[
-      ..._dlnaDevices,
-      ...app.dlnaDevices.where((d) => !_dlnaDevices.any((e) => e.udn == d.udn)),
-    ];
     final extraPeers = _connect.discoveredPeers.where((p) {
       final host = (p['hostIp'] ?? p['host'] ?? '').toString().trim();
-      return host.isNotEmpty &&
-          host != _connect.hostIp &&
-          host != _connect.remoteIp;
+      final devId = (p['deviceId'] ?? '').toString().trim();
+      if (devId.isNotEmpty && devId == _connect.deviceId) return false;
+      return host.isNotEmpty && host != _connect.remoteIp;
     }).toList();
 
-    final activeTitle = dlnaCasting && dlnaName.isNotEmpty
-        ? 'DLNA · $dlnaName'
-        : (usbActive && usbName.isNotEmpty ? 'USB DAC · $usbName' : '本机扬声器 / 耳机');
-    final specLabel = app.audioSpec.displayLabel.isNotEmpty
-        ? app.audioSpec.displayLabel
-        : app.preferredQuality.label;
-    final activeSubtitle = dlnaCasting
-        ? '正在局域网无线投屏播放 · 轻点进入声学调节'
-        : (usbActive
-            ? '硬件直通独占 · ${usbRate > 0 ? '${(usbRate / 1000).toStringAsFixed(1)}kHz' : specLabel}'
-            : '$specLabel · ${app.exclusiveAudioMode ? '插外置 DAC 自动独占直通' : '系统音频输出 · 点按调音效'}');
-
-    final hasNearby =
-        _connect.hasPairedRemote || extraPeers.isNotEmpty || mergedDlna.isNotEmpty;
+    final remoteTitle = (_connect.remoteSnapshot['title'] ?? '').toString().trim();
+    final remoteArtist = (_connect.remoteSnapshot['artist'] ?? '').toString().trim();
+    final remotePlaying = _connect.remoteSnapshot['isPlaying'] == true;
+    final remotePosMs =
+        (_connect.remoteSnapshot['positionMs'] as num?)?.toInt() ??
+            (((_connect.remoteSnapshot['positionSec'] as num?)?.toDouble() ?? 0) * 1000)
+                .round();
+    final remoteDurMs =
+        (_connect.remoteSnapshot['durationMs'] as num?)?.toInt() ?? 0;
+    final rawVol = (_connect.remoteSnapshot['volume'] as num?)?.toDouble();
+    final liveRemoteVol = rawVol != null
+        ? (rawVol > 1.0 ? (rawVol / 100.0).clamp(0.0, 1.0) : rawVol.clamp(0.0, 1.0))
+        : _remoteVolDraft;
+    final effectiveVol = _draggingRemoteVol ? _remoteVolDraft : liveRemoteVol;
+    final curRemotePosMs = _scrubbingRemote && remoteDurMs > 0
+        ? (remoteDurMs * _remoteScrubRatio).round()
+        : remotePosMs;
+    final remoteRatio = remoteDurMs > 0
+        ? (curRemotePosMs / remoteDurMs).clamp(0.0, 1.0)
+        : 0.0;
 
     return AppleGlassSheetSurface(
       maxHeightFactor: 0.84,
@@ -183,19 +163,53 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
           const AppleSheetGrabber(),
           const SizedBox(height: 12),
 
-          // Minimal AirPlay Header
+          // Focused Header: 弥音接力 Protagonist
           Row(
             children: [
-              Text(
-                '音频输出',
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.4,
-                  color: ApplePalette.label(context),
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [accent, accent.withValues(alpha: 0.72)],
+                  ),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                alignment: Alignment.center,
+                child: const Icon(
+                  CupertinoIcons.dot_radiowaves_left_right,
+                  size: 18,
+                  color: Color(0xFFFFFFFF),
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      context.tr('connect.title', '弥音接力'),
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.4,
+                        color: ApplePalette.label(context),
+                      ),
+                    ),
+                    Text(
+                      song != null
+                          ? '本机播放中 · ${song.title}'
+                          : '手机 · 电脑 · 平板 · 电视局域网无缝接力',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: ApplePalette.secondaryLabel(context),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               AppleGlassCircleButton(
                 icon: CupertinoIcons.refresh,
                 size: 34,
@@ -214,122 +228,283 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
               ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
 
-          // 1. Current Active Audio Output Hero Card
-          AppleSpringTap(
-            pressedScale: 0.985,
-            onTap: () {
-              Navigator.of(context).maybePop();
-              showAudioEffectSheet(context);
-            },
-            child: Container(
+          // 1. Active Paired MELUNE Device Hero Card
+          if (_connect.hasPairedRemote) ...[
+            Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
                 color: ApplePalette.groupedCard(context),
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(
-                  color: accent.withValues(alpha: 0.35),
+                  color: _connect.remoteOnline
+                      ? accent.withValues(alpha: 0.42)
+                      : ApplePalette.cardBorder(context),
                   width: 1.0,
                 ),
               ),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    alignment: Alignment.center,
-                    child: app.isPlaying
-                        ? AppleEqualizerWave(playing: true, color: accent, size: 18)
-                        : Icon(
-                            usbActive
-                                ? CupertinoIcons.hifispeaker_fill
-                                : (dlnaCasting
-                                    ? CupertinoIcons.tv_fill
-                                    : CupertinoIcons.headphones),
-                            size: 21,
-                            color: accent,
+                  Row(
+                    children: [
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          _platformIcon(
+                            _connect.remotePlatform,
+                            _connect.remoteDeviceName,
                           ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                          size: 20,
+                          color: accent,
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Flexible(
-                              child: Text(
-                                activeTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w800,
-                                  color: ApplePalette.label(context),
+                            Row(
+                              children: [
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  margin: const EdgeInsets.only(right: 6),
+                                  decoration: BoxDecoration(
+                                    color: _connect.remoteOnline
+                                        ? const Color(0xFF30D158)
+                                        : const Color(0xFFFF9F0A),
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              ),
+                                Flexible(
+                                  child: Text(
+                                    _connect.remoteDeviceName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w800,
+                                      color: ApplePalette.label(context),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 1.5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accent.withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                '当前',
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: accent,
-                                ),
+                            const SizedBox(height: 2),
+                            Text(
+                              remoteTitle.isNotEmpty
+                                  ? '${remotePlaying ? '正在播放' : '已暂停'} · $remoteTitle${remoteArtist.isNotEmpty ? ' — $remoteArtist' : ''}'
+                                  : '${_connect.remoteOnline ? '局域网在线' : '等待重连'} · ${_connect.remoteIp}:${_connect.remotePort}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: ApplePalette.secondaryLabel(context),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 2.5),
-                        Text(
-                          activeSubtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
+                      ),
+                      AppleGlassCircleButton(
+                        icon: CupertinoIcons.backward_fill,
+                        size: 30,
+                        iconSize: 13,
+                        onTap: () => _connect.sendRemoteCommand('prev'),
+                      ),
+                      const SizedBox(width: 5),
+                      AppleGlassCircleButton(
+                        icon: remotePlaying
+                            ? CupertinoIcons.pause_fill
+                            : CupertinoIcons.play_fill,
+                        size: 34,
+                        iconSize: 15,
+                        onTap: () => _connect.sendRemoteCommand('toggle'),
+                      ),
+                      const SizedBox(width: 5),
+                      AppleGlassCircleButton(
+                        icon: CupertinoIcons.forward_fill,
+                        size: 30,
+                        iconSize: 13,
+                        onTap: () => _connect.sendRemoteCommand('next'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+
+                  // Interactive Remote Playback Progress Scrubber (theme-adaptive Light/Dark contrast!)
+                  Column(
+                    key: const ValueKey('connect_remote_scrubber'),
+                    children: [
+                      _RemoteVolumeTrack(
+                        value: remoteRatio,
+                        accent: accent,
+                        onChanged: (v) {
+                          setState(() {
+                            _scrubbingRemote = true;
+                            _remoteScrubRatio = v;
+                          });
+                        },
+                        onChangeEnd: (v) {
+                          setState(() => _scrubbingRemote = false);
+                          if (remoteDurMs > 0) {
+                            final targetSec = (remoteDurMs * v) / 1000.0;
+                            unawaited(
+                              _connect.sendRemoteCommand(
+                                'seek',
+                                value: targetSec,
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          Text(
+                            formatClockMs(curRemotePosMs),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: ApplePalette.tertiaryLabel(context),
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            formatClockMs(remoteDurMs),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: ApplePalette.tertiaryLabel(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Interactive Remote Volume Control Bar
+                  Row(
+                    key: const ValueKey('connect_remote_volume'),
+                    children: [
+                      AppleSpringTap(
+                        onTap: () {
+                          final next = effectiveVol > 0.01
+                              ? 0.0
+                              : _preMuteRemoteVol.clamp(0.15, 1.0);
+                          if (effectiveVol > 0.01) {
+                            _preMuteRemoteVol = effectiveVol;
+                          }
+                          setState(() => _remoteVolDraft = next);
+                          unawaited(
+                            _connect.sendRemoteCommand('volume', value: next),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: Icon(
+                            effectiveVol <= 0.01
+                                ? CupertinoIcons.speaker_slash_fill
+                                : (effectiveVol < 0.5
+                                    ? CupertinoIcons.speaker_1_fill
+                                    : CupertinoIcons.speaker_2_fill),
+                            size: 16,
                             color: ApplePalette.secondaryLabel(context),
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                      Expanded(
+                        child: _RemoteVolumeTrack(
+                          value: effectiveVol,
+                          accent: accent,
+                          onChanged: (v) {
+                            setState(() {
+                              _draggingRemoteVol = true;
+                              _remoteVolDraft = v;
+                            });
+                          },
+                          onChangeEnd: (v) {
+                            if (v > 0.01) _preMuteRemoteVol = v;
+                            setState(() {
+                              _draggingRemoteVol = false;
+                              _remoteVolDraft = v;
+                            });
+                            unawaited(
+                              _connect.sendRemoteCommand('volume', value: v),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 36,
+                        child: Text(
+                          '${(effectiveVol * 100).round()}%',
+                          textAlign: TextAlign.right,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: ApplePalette.secondaryLabel(context),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  AppleGlassPillButton(
-                    label: app.exclusiveAudioMode ? '直通开' : 'USB 直通',
-                    accentFill: app.exclusiveAudioMode,
-                    height: 30,
-                    horizontalPadding: 11,
-                    fontSize: 11.5,
-                    onTap: () => app.setExclusiveAudioMode(!app.exclusiveAudioMode),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: AppleGlassPillButton(
+                          icon: CupertinoIcons.arrow_up_right_circle_fill,
+                          label: context.tr('connect.pushToRemote', '推送到它播'),
+                          accentFill: true,
+                          height: 36,
+                          fontSize: 12.5,
+                          onTap: () async {
+                            final r = await _connect.pushCurrentTrackToRemote(app);
+                            app.showToast(r.message);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: AppleGlassPillButton(
+                          icon: CupertinoIcons.arrow_down_left_circle_fill,
+                          label: context.tr('connect.pullToLocal', '拉取回本机'),
+                          height: 36,
+                          fontSize: 12.5,
+                          onTap: () async {
+                            final r = await _connect.pullRemoteTrackToLocal(app);
+                            app.showToast(r.message);
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
-          ),
-          const SizedBox(height: 16),
+            const SizedBox(height: 16),
+          ],
 
-          // 2. Unified Nearby Castable Devices Radar Header
+          // 2. Nearby MELUNE Devices Radar
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Row(
               children: [
                 Text(
-                  _scanning ? '正在探测附近设备…' : '附近可投射设备',
+                  _scanning
+                      ? context.tr('connect.scanning', '正在扫描同一 Wi-Fi 下的弥音设备…')
+                      : context.tr('connect.nearbyDevices', '附近弥音设备'),
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
@@ -337,63 +512,83 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
                   ),
                 ),
                 const Spacer(),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    Navigator.of(context).maybePop();
-                    showDlnaCastSheet(context);
-                  },
-                  child: Text(
-                    'DLNA 手动探测 ›',
+                if (_connect.hostRunning && _connect.hostIp != '127.0.0.1')
+                  Text(
+                    '本机 ${_connect.hostIp} · PIN ${_connect.hostPin}',
                     style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: ApplePalette.tertiaryLabel(context),
                     ),
                   ),
-                ),
               ],
             ),
           ),
           const SizedBox(height: 8),
 
-          if (!hasNearby)
+          if (extraPeers.isEmpty)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
               decoration: BoxDecoration(
                 color: ApplePalette.groupedCard(context),
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(color: ApplePalette.cardBorder(context)),
               ),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: ApplePalette.subtleFill(context),
-                      shape: BoxShape.circle,
-                    ),
-                    alignment: Alignment.center,
-                    child: Icon(
-                      CupertinoIcons.dot_radiowaves_left_right,
-                      size: 18,
-                      color: ApplePalette.secondaryLabel(context),
-                    ),
+                  Row(
+                    children: [
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: ApplePalette.subtleFill(context),
+                          shape: BoxShape.circle,
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          CupertinoIcons.dot_radiowaves_left_right,
+                          size: 18,
+                          color: ApplePalette.secondaryLabel(context),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          _scanning
+                              ? '正在搜索局域网内的电脑、手机、平板与电视端弥音…'
+                              : '暂未扫到其他弥音设备。请确认双方在同一 Wi-Fi 网段，或直接扫码 / 输入 PIN 配对。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: ApplePalette.secondaryLabel(context),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      _scanning
-                          ? '正在同一 Wi-Fi 下检索弥音设备与 DLNA 电视 / 音箱…'
-                          : '暂未发现局域网设备，可点下方「扫码连接」直接配对电脑或电视端弥音',
-                      style: TextStyle(
-                        fontSize: 12,
-                        height: 1.4,
-                        color: ApplePalette.secondaryLabel(context),
+                  if (isWindowsPc) ...[
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: AppleGlassPillButton(
+                        icon: CupertinoIcons.shield_fill,
+                        label: '一键放行 Windows 防火墙',
+                        height: 30,
+                        horizontalPadding: 12,
+                        fontSize: 11.5,
+                        onTap: () async {
+                          final ok = await DesktopWindowBridge.instance
+                              .allowConnectFirewall();
+                          app.showToast(
+                            ok ? '已添加弥音接力防火墙放行规则，正在重新扫描' : '未完成防火墙授权',
+                          );
+                          if (ok) unawaited(_scanNearby());
+                        },
                       ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             )
@@ -407,58 +602,42 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
               clipBehavior: Clip.antiAlias,
               child: Column(
                 children: [
-                  // Paired MELUNE Connect Device
-                  if (_connect.hasPairedRemote) ...[
-                    _RadarDeviceRow(
-                      icon: CupertinoIcons.desktopcomputer,
-                      iconColor: const Color(0xFF3456BE),
-                      title: _connect.remoteDeviceName,
-                      subtitle:
-                          '弥音接力 · ${_connect.remoteOnline ? '在线' : '待连接'} (${_connect.remoteIp})',
-                      onlineDot: _connect.remoteOnline,
-                      actionLabel: '推送播',
-                      accentAction: true,
-                      onAction: () async {
-                        final r = await _connect.pushCurrentTrackToRemote(app);
-                        app.showToast(r.message);
-                      },
-                      onTap: () {
-                        Navigator.of(context).maybePop();
-                        showMeluneConnectSheet(context);
-                      },
-                    ),
-                    if (extraPeers.isNotEmpty || mergedDlna.isNotEmpty)
-                      const AppleHairline(indent: 62),
-                  ],
-
-                  // Discovered LAN MELUNE Peers
                   for (var i = 0; i < extraPeers.length; i++) ...[
                     _RadarDeviceRow(
-                      icon: CupertinoIcons.dot_radiowaves_left_right,
-                      iconColor: const Color(0xFF0A84FF),
+                      icon: _platformIcon(
+                        (extraPeers[i]['platform'] ?? '').toString(),
+                        (extraPeers[i]['deviceName'] ?? '').toString(),
+                      ),
+                      iconColor: accent,
                       title: (extraPeers[i]['deviceName'] ??
                               extraPeers[i]['hostIp'] ??
-                              extraPeers[i]['host'] ??
                               '弥音设备')
                           .toString(),
                       subtitle:
-                          '局域网弥音 · ${extraPeers[i]['hostIp'] ?? extraPeers[i]['host']}:${extraPeers[i]['port'] ?? 43828}',
-                      actionLabel: '直连',
+                          '${MeluneConnectService.deviceLabelForPlatform((extraPeers[i]['platform'] ?? '').toString())} · ${extraPeers[i]['hostIp']}:${extraPeers[i]['port'] ?? 43828}',
+                      onlineDot: true,
+                      actionLabel: '一键接力',
+                      accentAction: true,
                       onAction: () async {
-                        final ip = (extraPeers[i]['hostIp'] ?? extraPeers[i]['host'] ?? '').toString().trim();
-                        final port = (extraPeers[i]['port'] as num?)?.toInt() ?? 43828;
-                        final secret = MeluneConnectService.deriveAccountConnectSecret(
-                          app.account?.userid,
-                        );
+                        final ip = (extraPeers[i]['hostIp'] ?? '').toString().trim();
+                        final port =
+                            (extraPeers[i]['port'] as num?)?.toInt() ?? 43828;
+                        final secret =
+                            MeluneConnectService.deriveAccountConnectSecret(
+                              app.account?.userid,
+                            );
                         if (secret.isNotEmpty) {
                           final auto = await _connect.tryAutoPairWithPeer(
                             ip: ip,
                             port: port,
                             accountSecret: secret,
-                            fallbackName: (extraPeers[i]['deviceName'] ?? '').toString(),
+                            fallbackName:
+                                (extraPeers[i]['deviceName'] ?? '').toString(),
                           );
-                          app.showToast(auto.message);
-                          if (auto.ok) return;
+                          if (auto.ok) {
+                            app.showToast(auto.message);
+                            return;
+                          }
                         }
                         if (!context.mounted) return;
                         Navigator.of(context).maybePop();
@@ -469,31 +648,18 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
                         );
                       },
                       onTap: () {
+                        final ip = (extraPeers[i]['hostIp'] ?? '').toString().trim();
+                        final port =
+                            (extraPeers[i]['port'] as num?)?.toInt() ?? 43828;
                         Navigator.of(context).maybePop();
-                        showMeluneConnectSheet(context);
+                        showMeluneConnectSheet(
+                          context,
+                          initialIp: ip,
+                          initialPort: port,
+                        );
                       },
                     ),
-                    if (i < extraPeers.length - 1 || mergedDlna.isNotEmpty)
-                      const AppleHairline(indent: 62),
-                  ],
-
-                  // Discovered DLNA TVs & Speakers
-                  for (var i = 0; i < mergedDlna.length; i++) ...[
-                    _RadarDeviceRow(
-                      icon: CupertinoIcons.tv,
-                      iconColor: const Color(0xFF5856D6),
-                      title: mergedDlna[i].name,
-                      subtitle: mergedDlna[i].host.isNotEmpty
-                          ? 'DLNA 投屏 · ${mergedDlna[i].host}'
-                          : 'DLNA / UPnP 渲染器',
-                      actionLabel: _castingBusy ? '投屏中' : '投屏',
-                      onAction: () => _castToDlna(app, mergedDlna[i]),
-                      onTap: () {
-                        Navigator.of(context).maybePop();
-                        showDlnaCastSheet(context);
-                      },
-                    ),
-                    if (i < mergedDlna.length - 1) const AppleHairline(indent: 62),
+                    if (i < extraPeers.length - 1) const AppleHairline(indent: 62),
                   ],
                 ],
               ),
@@ -501,26 +667,31 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
 
           const SizedBox(height: 16),
 
-          // 3. Bottom Compact Dual Actions
+          // 3. Primary Connect Actions (compact labels guaranteed zero overflow at 360px!)
           Row(
             children: [
-              Expanded(
-                child: AppleGlassPillButton(
-                  icon: CupertinoIcons.qrcode_viewfinder,
-                  label: '扫码连接设备',
-                  accentFill: true,
-                  height: 42,
-                  fontSize: 13,
-                  onTap: () => _scanAndPairDevice(app),
+              if (isMobileOs) ...[
+                Expanded(
+                  child: AppleGlassPillButton(
+                    icon: CupertinoIcons.qrcode_viewfinder,
+                    label: context.tr('connect.scanQr', '扫码配对设备'),
+                    accentFill: true,
+                    height: 42,
+                    horizontalPadding: 10,
+                    fontSize: 12.5,
+                    onTap: () => _scanAndPairDevice(app),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
+                const SizedBox(width: 10),
+              ],
               Expanded(
                 child: AppleGlassPillButton(
-                  icon: CupertinoIcons.dot_radiowaves_left_right,
-                  label: '接力与 NAS',
+                  icon: CupertinoIcons.qrcode,
+                  label: context.tr('connect.hostQrNas', '本机码与 NAS'),
+                  accentFill: !isMobileOs,
                   height: 42,
-                  fontSize: 13,
+                  horizontalPadding: 10,
+                  fontSize: 12.5,
                   onTap: () {
                     Navigator.of(context).maybePop();
                     showMeluneConnectSheet(context);
@@ -528,6 +699,57 @@ class _OutputDeviceHubSheetState extends State<_OutputDeviceHubSheet> {
                 ),
               ),
             ],
+          ),
+
+          const SizedBox(height: 18),
+
+          // 4. Low-key Secondary Entry: DLNA TV / Speaker Casting
+          AppleSpringTap(
+            pressedScale: 0.988,
+            onTap: () {
+              Navigator.of(context).maybePop();
+              showDlnaCastSheet(context);
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: ApplePalette.subtleFill(context),
+                borderRadius: BorderRadius.circular(15),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    CupertinoIcons.tv,
+                    size: 16,
+                    color: dlnaCasting
+                        ? accent
+                        : ApplePalette.secondaryLabel(context),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      dlnaCasting && dlnaName.isNotEmpty
+                          ? 'DLNA 正在投屏：$dlnaName'
+                          : context.tr('connect.dlnaRow', 'DLNA 无线投屏（电视 / 音箱）'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: dlnaCasting
+                            ? accent
+                            : ApplePalette.secondaryLabel(context),
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    CupertinoIcons.chevron_right,
+                    size: 13,
+                    color: ApplePalette.tertiaryLabel(context),
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),
@@ -584,7 +806,7 @@ class _RadarDeviceRow extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      if (onlineDot) ...[
+                      if (onlineDot)
                         Container(
                           width: 7,
                           height: 7,
@@ -594,7 +816,6 @@ class _RadarDeviceRow extends StatelessWidget {
                             shape: BoxShape.circle,
                           ),
                         ),
-                      ],
                       Flexible(
                         child: Text(
                           title,
@@ -633,6 +854,88 @@ class _RadarDeviceRow extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _RemoteVolumeTrack extends StatefulWidget {
+  const _RemoteVolumeTrack({
+    required this.value,
+    required this.accent,
+    required this.onChanged,
+    required this.onChangeEnd,
+  });
+
+  final double value;
+  final Color accent;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<double> onChangeEnd;
+
+  @override
+  State<_RemoteVolumeTrack> createState() => _RemoteVolumeTrackState();
+}
+
+class _RemoteVolumeTrackState extends State<_RemoteVolumeTrack> {
+  bool _dragging = false;
+  double _last = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final v = widget.value.clamp(0.0, 1.0);
+    return SizedBox(
+      height: 26,
+      child: LayoutBuilder(
+        builder: (_, c) {
+          final w = c.maxWidth;
+          double ratioAt(double dx) => w <= 0 ? 0.0 : (dx / w).clamp(0.0, 1.0);
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) {
+              final r = ratioAt(d.localPosition.dx);
+              _last = r;
+              widget.onChangeEnd(r);
+            },
+            onHorizontalDragStart: (d) {
+              final r = ratioAt(d.localPosition.dx);
+              _last = r;
+              setState(() => _dragging = true);
+              widget.onChanged(r);
+            },
+            onHorizontalDragUpdate: (d) {
+              final r = ratioAt(d.localPosition.dx);
+              _last = r;
+              widget.onChanged(r);
+            },
+            onHorizontalDragEnd: (_) {
+              setState(() => _dragging = false);
+              widget.onChangeEnd(_last);
+            },
+            onHorizontalDragCancel: () => setState(() => _dragging = false),
+            child: Center(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                height: _dragging ? 8.0 : 5.5,
+                width: w,
+                decoration: BoxDecoration(
+                  color: ApplePalette.subtleFill(context),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: FractionallySizedBox(
+                  alignment: Alignment.centerLeft,
+                  widthFactor: v,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: widget.accent,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

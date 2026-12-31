@@ -182,6 +182,14 @@ export class AudioFx {
     return `fx_${this.hash(`${srcKey}|${this.signature()}`)}.wav`;
   }
 
+  /**
+   * 用「给定参数签名」算成品名。冷启时 native 还没 init（signature() 还是默认值），
+   * 但参数已经落在 fxstate 文件里，可以据此提前算出同一套参数会落到哪个文件。
+   */
+  nameWithSig(srcKey: string, sig: string): string {
+    return `fx_${this.hash(`${srcKey}|${sig}`)}.wav`;
+  }
+
   /** 成品缓存超过上限就按时间从旧到新清，避免越攒越大 */
   pruneCacheToLimit(maxBytes: number): void {
     try {
@@ -321,7 +329,12 @@ export class AudioFx {
   }
 
   signature(): string {
-    const bands = this.bandsArr.join(',');
+    // 归一化后再拼：Dart 和 fxstate 两条来路的数值可能只是浮点表示不同（2 与 2.0000001），
+    // 拼成字符串就会算出两个不同的成品名，冷启时表现为「先放一份、0.8s 后又换一份」。
+    const bands = this.bandsArr.map((v: number) => {
+      const r: number = Math.round(v * 10) / 10;
+      return r === 0 ? '0' : `${r}`;
+    }).join(',');
     const ir = this.spatial === null ? '' : this.spatial.path;
     return `${bands}|${ir}|${Math.round(this.wetValue * 100)}`;
   }
@@ -646,7 +659,7 @@ export class AudioFx {
     return false;
   }
 
-  async ensureLocalFile(url: string): Promise<string> {
+  async ensureLocalFile(url: string, headers?: Record<string, string>): Promise<string> {
     const u = url.trim();
     if (!u.startsWith('http://') && !u.startsWith('https://')) {
       return u;
@@ -665,6 +678,15 @@ export class AudioFx {
     }
     const httpRequest = http.createHttp();
     try {
+      // 整首无损 25~40MB：先试流式（边收边写盘），一次性攒进 ArrayBuffer 再写盘
+      // 在真机上会偶发 2300028「Failed to write the received data to the disk or application」。
+      try {
+        if (await this.streamToFile(u, target, headers)) {
+          return target;
+        }
+      } catch (streamError) {
+        // 流式失败再退回整包下载
+      }
       const response = await httpRequest.request(u, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
@@ -685,6 +707,47 @@ export class AudioFx {
       return target;
     } finally {
       httpRequest.destroy();
+    }
+  }
+
+  /** 流式下载：边收边写，返回是否成功（失败由调用方决定要不要退回整包） */
+  async streamToFile(url: string, target: string, headers?: Record<string, string>): Promise<boolean> {
+    const req = http.createHttp();
+    let file: fs.File | undefined = undefined;
+    let total = 0;
+    try {
+      file = fs.openSync(target, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const fd: number = file.fd;
+      req.on('dataReceive', (chunk: ArrayBuffer) => {
+        if (chunk !== null && chunk !== undefined && chunk.byteLength > 0) {
+          fs.writeSync(fd, chunk);
+          total += chunk.byteLength;
+        }
+      });
+      const header: Record<string, string> = { 'User-Agent': 'Mozilla/5.0 (Linux; HarmonyOS) Melune/2.9' };
+      if (headers !== undefined) {
+        for (const k of Object.keys(headers)) {
+          header[k] = headers[k];
+        }
+      }
+      const code: number = await req.requestInStream(url, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 20000,
+        readTimeout: 120000,
+        header: header
+      });
+      if (code !== 200 && code !== 206) {
+        return false;
+      }
+      return total > 2048;
+    } catch (e) {
+      return false;
+    } finally {
+      if (file !== undefined) {
+        fs.closeSync(file);
+      }
+      req.off('dataReceive');
+      req.destroy();
     }
   }
 

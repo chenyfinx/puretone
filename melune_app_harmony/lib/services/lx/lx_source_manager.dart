@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -344,21 +343,35 @@ class LxSourceManager extends ChangeNotifier {
   /// 洛雪官方的 musicInfo 是「meta 里塞一份」，但社区脚本大量直接读顶层
   /// （野草🌾 取址就是 `musicInfo.hash`，只给 meta 它会拼出 …/undefined/…），
   /// 所以两个位置都给。
-  Map<String, dynamic> _musicInfo(Song song, String source) {
+  Map<String, dynamic> _musicInfo(
+    Song song,
+    String source, {
+    String kgHash = '',
+  }) {
+    // 跨平台曲目（QQ/网易云/汽水榜）本身没有酷狗 hash，但「同名匹配」能查到一个。
+    // 酷狗平台优先用这个 hash，否则脚本只能拿到空 id 去拼 …/kg//320k。
+    final hash = song.hash.isNotEmpty
+        ? song.hash
+        : (source == 'kg' ? kgHash : '');
+    final nid = hash.isNotEmpty ? hash : song.id;
     final meta = <String, dynamic>{
-      'hash': song.hash,
-      'hash320': song.hash320 ?? '',
-      'hashFlac': song.hashFlac ?? '',
-      'songId': song.id,
-      'songmid': song.id,
-      'strMediaMid': song.id,
+      'songId': nid,
+      'songmid': nid,
       'albumName': song.album,
-      'albumId': song.albumId ?? '',
-      'albumMid': song.albumId ?? '',
-      'pic': song.coverUrl,
       'duration': song.durationSec,
       'quality': '',
     };
+    // 社区脚本大量写 `musicInfo.hash ?? musicInfo.songmid`：只要把空串塞进 hash，
+    // `??` 就认为它「有值」，于是拼出 …/url/tx//320k 这种空 id 请求（真机实测 404）。
+    // 所以空值一律不写这个键，让脚本的兜底顺序生效。
+    if (hash.isNotEmpty) meta['hash'] = hash;
+    if ((song.hash320 ?? '').isNotEmpty) meta['hash320'] = song.hash320;
+    if ((song.hashFlac ?? '').isNotEmpty) meta['hashFlac'] = song.hashFlac;
+    if ((song.albumId ?? '').isNotEmpty) {
+      meta['albumId'] = song.albumId;
+      meta['albumMid'] = song.albumId;
+    }
+    if (song.coverUrl.isNotEmpty) meta['pic'] = song.coverUrl;
     return <String, dynamic>{
       'source': source,
       'name': song.title,
@@ -453,6 +466,7 @@ class LxSourceManager extends ChangeNotifier {
     String fileName,
     Song song, {
     String quality = '320k',
+    String kgHash = '',
   }) async {
     await load();
     LxSourceEntry? entry;
@@ -472,9 +486,10 @@ class LxSourceManager extends ChangeNotifier {
     for (final platform in _platformCandidates(song)) {
       if (entry.sources.isNotEmpty && !entry.supports(platform)) continue;
       final askQuality = _qualityFor(entry, platform, quality);
+      final info = _musicInfo(song, platform, kgHash: kgHash);
       final res = await LxJsEngine.instance.request('musicUrl', {
         'source': platform,
-        'info': {'musicInfo': _musicInfo(song, platform), 'type': askQuality},
+        'info': {'musicInfo': info, 'type': askQuality},
       });
       final data = res?['data'];
       var url = '';
@@ -485,7 +500,18 @@ class LxSourceManager extends ChangeNotifier {
           if (urls.isNotEmpty) url = '${urls.first}'.trim();
         }
       }
-      if (url.isEmpty) continue;
+      if (url.isEmpty) {
+        final err = '${res?['error'] ?? res?['message'] ?? ''}'.trim();
+        await LxJsEngine.instance.logVia(
+          '[URL] ${entry.fileName} $platform $askQuality id=${info['hash'] ?? info['songmid']} '
+          '=> miss ${err.isEmpty ? '' : err}',
+        );
+        continue;
+      }
+      await LxJsEngine.instance.logVia(
+        '[URL] ${entry.fileName} $platform $askQuality id=${info['hash'] ?? info['songmid']} '
+        '=> hit host=${Uri.tryParse(url)?.host ?? '?'}',
+      );
       return ResolvedPlayStream(
         url: url,
         quality: _qualityFromLabel(
@@ -501,6 +527,7 @@ class LxSourceManager extends ChangeNotifier {
   Future<ResolvedPlayStream?> resolve(
     Song song, {
     String quality = '320k',
+    String kgHash = '',
   }) async {
     await load();
     final candidates = enabledSources.where((e) => e.hasMusicUrlAction).toList();
@@ -518,7 +545,10 @@ class LxSourceManager extends ChangeNotifier {
         final askQuality = _qualityFor(entry, platform, quality);
         final res = await LxJsEngine.instance.request('musicUrl', {
           'source': platform,
-          'info': {'musicInfo': _musicInfo(song, platform), 'type': askQuality},
+          'info': {
+            'musicInfo': _musicInfo(song, platform, kgHash: kgHash),
+            'type': askQuality,
+          },
         });
         if (res == null) continue;
         final data = res['data'];

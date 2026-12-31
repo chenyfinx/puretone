@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -7,11 +8,14 @@ import 'package:melune_v3/services/lx/lx_js_engine.dart';
 import 'package:melune_v3/config/edition_config.dart';
 import 'package:melune_v3/models/music_models.dart';
 import 'package:melune_v3/services/audio/cross_platform_audio_engine.dart';
+import 'package:melune_v3/services/i18n/melune_i18n.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/kugou/kugou_api.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
+import 'package:melune_v3/ui/pc/pc_prism_theme.dart';
+import 'package:melune_v3/ui/pc/pc_shell.dart';
 import 'package:melune_v3/ui/shell/car_shell.dart';
 import 'package:melune_v3/ui/shell/desktop_shell.dart';
 import 'package:melune_v3/ui/shell/melune_shell.dart';
@@ -109,62 +113,68 @@ Future<void> _dumpCoverProbe() async {
 }
 
 class _MeluneUiLocalizations implements UiLocalizations {
-  const _MeluneUiLocalizations();
+  const _MeluneUiLocalizations(this.code);
+  final String code;
+
+  bool get _en => code == 'en';
+  bool get _tw => code == 'zh-TW';
 
   @override
-  String get back => '返回';
+  String get back => _en ? 'Back' : '返回';
   @override
-  String get cancel => '取消';
+  String get cancel => _en ? 'Cancel' : '取消';
   @override
-  String get clearSearch => '清除搜索';
+  String get clearSearch => _en ? 'Clear Search' : (_tw ? '清除搜尋' : '清除搜索');
   @override
-  String get close => '关闭';
+  String get close => _en ? 'Close' : (_tw ? '關閉' : '关闭');
   @override
-  String get copy => '复制';
+  String get copy => _en ? 'Copy' : (_tw ? '複製' : '复制');
   @override
-  String get cut => '剪切';
+  String get cut => _en ? 'Cut' : (_tw ? '剪下' : '剪切');
   @override
-  String get dialog => '对话框';
+  String get dialog => _en ? 'Dialog' : (_tw ? '對話方塊' : '对话框');
   @override
-  String get hidePassword => '隐藏密码';
+  String get hidePassword => _en ? 'Hide Password' : (_tw ? '隱藏密碼' : '隐藏密码');
   @override
-  String get more => '更多';
+  String get more => _en ? 'More' : '更多';
   @override
-  String get noSearchResults => '暂无匹配结果';
+  String get noSearchResults => _en ? 'No results' : (_tw ? '暫無符合結果' : '暂无匹配结果');
   @override
-  String get paste => '粘贴';
+  String get paste => _en ? 'Paste' : (_tw ? '貼上' : '粘贴');
   @override
-  String get reset => '重置';
+  String get reset => _en ? 'Reset' : '重置';
   @override
-  String get select => '选择';
+  String get select => _en ? 'Select' : (_tw ? '選擇' : '选择');
   @override
-  String get search => '搜索';
+  String get search => _en ? 'Search' : (_tw ? '搜尋' : '搜索');
   @override
-  String get selectAll => '全选';
+  String get selectAll => _en ? 'Select All' : (_tw ? '全選' : '全选');
   @override
-  String get showLess => '收起';
+  String get showLess => _en ? 'Show Less' : '收起';
   @override
-  String get showMore => '展开';
+  String get showMore => _en ? 'Show More' : (_tw ? '展開' : '展开');
   @override
-  String get showPassword => '显示密码';
+  String get showPassword => _en ? 'Show Password' : (_tw ? '顯示密碼' : '显示密码');
   @override
-  String get sort => '排序';
+  String get sort => _en ? 'Sort' : '排序';
   @override
-  String get submit => '确定';
+  String get submit => _en ? 'OK' : (_tw ? '確定' : '确定');
 }
 
-class _MeluneL10nDelegate extends LocalizationsDelegate<UiLocalizations> {
-  const _MeluneL10nDelegate();
+class MeluneL10nDelegate extends LocalizationsDelegate<UiLocalizations> {
+  const MeluneL10nDelegate();
 
   @override
   bool isSupported(Locale locale) => true;
 
   @override
-  Future<UiLocalizations> load(Locale locale) =>
-      SynchronousFuture(const _MeluneUiLocalizations());
+  Future<UiLocalizations> load(Locale locale) {
+    final code = MeluneI18n.effectiveCode('system', locale);
+    return SynchronousFuture(_MeluneUiLocalizations(code));
+  }
 
   @override
-  bool shouldReload(_MeluneL10nDelegate old) => false;
+  bool shouldReload(MeluneL10nDelegate old) => false;
 }
 
 class MeluneV3App extends StatefulWidget {
@@ -287,25 +297,39 @@ class _MeluneV3AppState extends State<MeluneV3App> {
 
   @override
   Widget build(BuildContext context) {
+    final isDesktopOs =
+        !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+    // Disable full-screen synchronous `LiquidGlassHost` capture (`picture.toImageSync`)
+    // on Windows/macOS/Linux Skia OpenGL so PC animations & scrolling stay locked at 60/120fps!
+    final LiquidGlassQuality? resolvedQuality = isDesktopOs
+        ? null
+        : (_cachedGlassPreset == GlassPreset.off
+            ? LiquidGlassQuality.standard
+            : (_cachedGlassPreset == GlassPreset.crystal ||
+                    _cachedGlassPreset == GlassPreset.liquid
+                ? LiquidGlassQuality.ultra
+                : LiquidGlassQuality.standard));
+
     return MeluneAppScope(
       state: _appState,
       child: PrismApp(
-        title: '弥音 · MELUNE',
+        title: MeluneI18n.tr(_appState.appLanguage, 'app.fullName'),
         debugShowCheckedModeBanner: false,
+        locale: MeluneI18n.resolveLocale(_appState.appLanguage),
         themeMode: _cachedThemeMode,
         theme: _lightTheme,
         darkTheme: _darkTheme,
-        liquidGlass: _cachedGlassPreset == GlassPreset.off
-            ? LiquidGlassQuality.standard
-            : (_cachedGlassPreset == GlassPreset.crystal || _cachedGlassPreset == GlassPreset.liquid
-                ? LiquidGlassQuality.ultra
-                : LiquidGlassQuality.standard),
+        liquidGlass: resolvedQuality,
         remoteFocus: MeluneEditionConfig.isCompiledTv,
         localizationsDelegates: const [
-          _MeluneL10nDelegate(),
+          MeluneL10nDelegate(),
           GlobalWidgetsLocalizations.delegate,
         ],
-        supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
+        supportedLocales: const [
+          Locale('zh', 'CN'),
+          Locale('zh', 'TW'),
+          Locale('en', 'US'),
+        ],
         builder: (context, child) {
           final size = MediaQuery.sizeOf(context);
           final cs = context.colorScheme;
@@ -333,27 +357,47 @@ class _MeluneV3AppState extends State<MeluneV3App> {
                       top: MediaQuery.paddingOf(ctx).top + 14,
                       child: IgnorePointer(
                         child: Center(
-                          child: LiquidGlass(
-                            style: AppleGlass.droplet(cs, _cachedGlassPreset),
-                            borderRadius: BorderRadius.circular(999),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 18,
-                                vertical: 10,
-                              ),
-                              child: Text(
-                                msg,
-                                maxLines: 2,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  decoration: TextDecoration.none,
-                                  color: ApplePalette.label(ctx),
+                          child: isDesktopOs
+                              ? PcGlassSurface(
+                                  borderRadius: 999,
+                                  blurSigma: 12,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 18,
+                                    vertical: 10,
+                                  ),
+                                  child: Text(
+                                    msg,
+                                    maxLines: 2,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      decoration: TextDecoration.none,
+                                      color: ApplePalette.label(ctx),
+                                    ),
+                                  ),
+                                )
+                              : LiquidGlass(
+                                  style: AppleGlass.droplet(cs, _cachedGlassPreset),
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 10,
+                                    ),
+                                    child: Text(
+                                      msg,
+                                      maxLines: 2,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        decoration: TextDecoration.none,
+                                        color: ApplePalette.label(ctx),
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ),
-                          ),
                         ),
                       ),
                     );
@@ -390,7 +434,8 @@ class _AdaptiveMeluneRoot extends StatelessWidget {  const _AdaptiveMeluneRoot({
     return switch (edition) {
       MeluneEdition.tv => MeluneTvShell(autoStartHost: autoStartServices),
       MeluneEdition.car => const MeluneCarShell(),
-      MeluneEdition.desktop => const MeluneDesktopShell(),
+      MeluneEdition.desktop => MelunePcShell(autoStartServices: autoStartServices),
+      MeluneEdition.tablet => const MeluneDesktopShell(),
       MeluneEdition.mobile => const MeluneShell(),
     };
   }

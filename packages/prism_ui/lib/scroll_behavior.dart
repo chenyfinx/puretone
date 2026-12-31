@@ -8,6 +8,7 @@ import 'package:prism_ui/theme_data.dart';
 
 bool isTouchPlatform(TargetPlatform platform) => switch (platform) {
   TargetPlatform.android ||
+  TargetPlatform.ohos ||
   TargetPlatform.iOS ||
   TargetPlatform.fuchsia => true,
   TargetPlatform.linux ||
@@ -57,7 +58,7 @@ class BaseScrollBehavior extends ScrollBehavior {
     ScrollableDetails details,
   ) {
     return switch (getPlatform(context)) {
-      TargetPlatform.android => StretchingOverscrollIndicator(
+      TargetPlatform.android || TargetPlatform.ohos => StretchingOverscrollIndicator(
         axisDirection: details.direction,
         clipBehavior: details.decorationClipBehavior ?? Clip.hardEdge,
         child: child,

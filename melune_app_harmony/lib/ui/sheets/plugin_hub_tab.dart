@@ -6,6 +6,7 @@ import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
 import 'package:melune_v3/ui/apple/apple_icons.dart';
 import 'package:melune_v3/ui/sheets/custom_audio_source_section.dart';
+import 'package:melune_v3/ui/sheets/audio_effect_sheet.dart';
 import 'package:melune_v3/ui/pages/detail_pages.dart';
 import 'package:melune_v3/ui/widgets/melune_widgets.dart';
 import 'package:prism_ui/prism_ui.dart';
@@ -252,6 +253,43 @@ class _PluginHubTabState extends State<PluginHubTab> {
                 ),
               ],
             ),
+
+            // Desktop JS Sandbox Availability Notice (prevents blank-panel confusion on Windows/macOS)
+            if (!hub.isSandboxAvailable) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                decoration: BoxDecoration(
+                  color: ApplePalette.accent(context).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: ApplePalette.accent(context).withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      CupertinoIcons.info_circle_fill,
+                      size: 16,
+                      color: ApplePalette.accent(context),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '桌面端原生 JS 插件沙盒正在适配（即将上线）。当前可管理与同步扩展源；完整运行扩展面板与歌词/音源脚本请使用 Android / 平板端。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.4,
+                          fontWeight: FontWeight.w600,
+                          color: ApplePalette.label(context),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             // Safe Mode Banner
             if (hub.safeMode) ...[
@@ -545,9 +583,11 @@ class _PluginHubTabState extends State<PluginHubTab> {
             ? '安全模式已暂停'
             : !p.enabled
                 ? '已停用'
-                : p.badgeText.isNotEmpty
-                    ? p.badgeText
-                    : (p.hasPanel ? '轻点打开扩展面板' : '后台已就绪运行');
+                : MelunePluginHub.isAudioFxEmbeddedPlugin(p.manifest)
+                    ? '已内嵌至「音效与音质 → 均衡器」'
+                    : p.badgeText.isNotEmpty
+                        ? p.badgeText
+                        : (p.hasPanel ? '轻点打开扩展面板' : '后台已就绪运行');
 
     return AppleSpringTap(
       pressedScale: 0.985,
@@ -565,7 +605,10 @@ class _PluginHubTabState extends State<PluginHubTab> {
           return;
         }
         MeluneNativeSystem.instance.haptic('light');
-        if (p.enabled && !hub.safeMode && (p.hasPanel || p.loaded)) {
+        if (p.enabled && !hub.safeMode && MelunePluginHub.isAudioFxEmbeddedPlugin(p.manifest)) {
+          Navigator.of(context).maybePop();
+          showAudioEffectSheet(context, initialTab: 3);
+        } else if (p.enabled && !hub.safeMode && (p.hasPanel || p.loaded)) {
           Navigator.of(context).maybePop();
           Navigator.of(context).push(appleSlideRoute(PluginPanelPage(plugin: p)));
         } else {
@@ -1346,7 +1389,11 @@ class _PluginHubTabState extends State<PluginHubTab> {
         onOpenPanel: () {
           Navigator.of(ctx).maybePop();
           Navigator.of(context).maybePop();
-          Navigator.of(context).push(appleSlideRoute(PluginPanelPage(plugin: plugin)));
+          if (MelunePluginHub.isAudioFxEmbeddedPlugin(plugin.manifest)) {
+            showAudioEffectSheet(context, initialTab: 3);
+          } else {
+            Navigator.of(context).push(appleSlideRoute(PluginPanelPage(plugin: plugin)));
+          }
         },
       ),
     );
@@ -1384,16 +1431,24 @@ class _PreInstallReviewSheet extends StatefulWidget {
 
 class _PreInstallReviewSheetState extends State<_PreInstallReviewSheet> {
   bool _installing = false;
+  PluginInstallResult? _lastFailure;
 
-  Future<void> _confirmInstall() async {
+  Future<void> _confirmInstall({bool allowUnverified = false}) async {
     if (_installing) return;
-    setState(() => _installing = true);
+    setState(() {
+      _installing = true;
+      _lastFailure = null;
+    });
     final res = await widget.app.pluginHub.installFromManifest(
       widget.manifest,
       sourceName: widget.sourceName,
+      allowUnverified: allowUnverified,
     );
     if (!mounted) return;
-    setState(() => _installing = false);
+    setState(() {
+      _installing = false;
+      if (!res.ok) _lastFailure = res;
+    });
     widget.app.showToast(res.message);
     if (res.ok) Navigator.of(context).maybePop();
   }
@@ -1525,6 +1580,7 @@ class _PreInstallReviewSheetState extends State<_PreInstallReviewSheet> {
                           ),
                         )
                       : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             for (var i = 0; i < perms.length; i++) ...[
                               Padding(
@@ -1570,6 +1626,51 @@ class _PreInstallReviewSheetState extends State<_PreInstallReviewSheet> {
                           ],
                         ),
                 ),
+                if (_lastFailure != null && _lastFailure!.shaMismatch) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0x1FFF453A),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0x44FF453A)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'SHA-256 完整性校验明细',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFFF453A),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '清单期望：${_lastFailure!.expectedSha}\n实际拉取：${_lastFailure!.actualSha}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            height: 1.45,
+                            color: ApplePalette.secondaryLabel(context),
+                          ),
+                        ),
+                        if (widget.app.pluginHub.developerMode) ...[
+                          const SizedBox(height: 9),
+                          AppleGlassPillButton(
+                            icon: CupertinoIcons.exclamationmark_shield_fill,
+                            label: '仍信任并安装（开发者模式）',
+                            height: 36,
+                            fontSize: 12,
+                            onTap: _installing
+                                ? () {}
+                                : () => _confirmInstall(allowUnverified: true),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Container(
                   padding: const EdgeInsets.all(11),
@@ -1725,10 +1826,14 @@ class _PluginManageSheetState extends State<_PluginManageSheet> {
               ),
               physics: const BouncingScrollPhysics(),
               children: [
-                if (p.enabled && !hub.safeMode && (p.hasPanel || p.loaded)) ...[
+                if (p.enabled && !hub.safeMode && (p.hasPanel || p.loaded || MelunePluginHub.isAudioFxEmbeddedPlugin(p.manifest))) ...[
                   AppleGlassPillButton(
-                    icon: CupertinoIcons.app_badge,
-                    label: '打开扩展控制面板',
+                    icon: MelunePluginHub.isAudioFxEmbeddedPlugin(p.manifest)
+                        ? CupertinoIcons.slider_horizontal_3
+                        : CupertinoIcons.app_badge,
+                    label: MelunePluginHub.isAudioFxEmbeddedPlugin(p.manifest)
+                        ? '前往「音效与音质 → 均衡器」使用'
+                        : '打开扩展控制面板',
                     accentFill: true,
                     height: 42,
                     onTap: widget.onOpenPanel,
@@ -1774,43 +1879,6 @@ class _PluginManageSheetState extends State<_PluginManageSheet> {
                             value: p.pinned,
                             onChanged: (_) async {
                               await hub.togglePinned(p.manifest.id);
-                              if (mounted) setState(() {});
-                            },
-                          ),
-                        ],
-                      ),
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 10),
-                        child: AppleHairline(),
-                      ),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '固定到资料库快捷胶囊',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                    color: ApplePalette.label(context),
-                                  ),
-                                ),
-                                Text(
-                                  '在「资料库」顶部一键直达本扩展',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: ApplePalette.secondaryLabel(context),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Switch(
-                            value: p.pinnedLibrary,
-                            onChanged: (_) async {
-                              await hub.togglePinnedLibrary(p.manifest.id);
                               if (mounted) setState(() {});
                             },
                           ),
@@ -1955,6 +2023,7 @@ class _PluginManageSheetState extends State<_PluginManageSheet> {
                           ),
                         )
                       : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             for (var i = 0; i < p.manifest.permissions.length; i++) ...[
                               Padding(

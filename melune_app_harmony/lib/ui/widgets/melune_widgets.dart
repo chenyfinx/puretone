@@ -1,5 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:melune_v3/ui/widgets/melune_network_image.dart';
 import 'package:flutter/widgets.dart';
 import 'package:melune_v3/ui/apple/apple_icons.dart';
@@ -228,6 +231,8 @@ class _AppleEdgeSwipeBackState extends State<_AppleEdgeSwipeBack> {
 }
 
 /// Cached rounded artwork with subtle Apple Music borderless depth.
+/// Supports network (`http`/`https`), local disk files (`file://` or absolute paths),
+/// base64 `data:image/...`, AND Android `content://` local audio covers (Fixes #137 & #139!).
 class MeluneArtwork extends StatelessWidget {
   const MeluneArtwork({
     super.key,
@@ -241,6 +246,50 @@ class MeluneArtwork extends StatelessWidget {
   final double size;
   final double radius;
   final bool circular;
+
+  static final Map<String, Uint8List> _localBytesCache = <String, Uint8List>{};
+  static final Map<String, Future<Uint8List?>> _pendingLocalLoads = <String, Future<Uint8List?>>{};
+  static final Set<String> _missingLocalUris = <String>{};
+
+  static Future<Uint8List?> _loadContentBytes(String uri) {
+    final cached = _localBytesCache[uri];
+    if (cached != null) return Future<Uint8List?>.value(cached);
+    if (_missingLocalUris.contains(uri)) return Future<Uint8List?>.value(null);
+    return _pendingLocalLoads.putIfAbsent(uri, () async {
+      try {
+        final bytes = await MeluneNativeSystem.instance.readLocalCoverBytes(uri);
+        if (bytes != null && bytes.isNotEmpty) {
+          if (_localBytesCache.length >= 160) {
+            _localBytesCache.remove(_localBytesCache.keys.first);
+          }
+          _localBytesCache[uri] = bytes;
+          return bytes;
+        }
+        _missingLocalUris.add(uri);
+        return null;
+      } finally {
+        _pendingLocalLoads.remove(uri);
+      }
+    });
+  }
+
+  static Uint8List? _tryDecodeDataUri(String uri) {
+    final cached = _localBytesCache[uri];
+    if (cached != null) return cached;
+    final comma = uri.indexOf(',');
+    if (comma <= 0 || comma + 1 >= uri.length) return null;
+    try {
+      final bytes = base64Decode(uri.substring(comma + 1));
+      if (bytes.isEmpty) return null;
+      if (_localBytesCache.length >= 160) {
+        _localBytesCache.remove(_localBytesCache.keys.first);
+      }
+      _localBytesCache[uri] = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -283,38 +332,115 @@ class MeluneArtwork extends StatelessWidget {
     } else if (!normalized.startsWith('http') &&
         !normalized.startsWith('file://') &&
         !normalized.startsWith('/') &&
+        !normalized.startsWith('content://') &&
+        !normalized.startsWith('data:image/') &&
+        !RegExp(r'^[A-Za-z]:[\\/]').hasMatch(normalized) &&
         normalized.contains('.') &&
         normalized.contains('/')) {
       normalized = 'https://$normalized';
-    }
-    // 本地曲目的内嵌封面由原生侧抽出来落成沙箱文件，回传 file:// 路径，
-    // 远程封面走自建磁盘缓存（MeluneNetworkImage），本地文件走 Image.file，这里单独走 Image.file。
-    if (normalized.startsWith('file://') || normalized.startsWith('/')) {
-      final localPath = normalized.startsWith('file://')
-          ? Uri.parse(normalized).toFilePath()
-          : normalized;
-      meluneImageLog('[MELUNE v3] art local size=${size.round()} $localPath');
-      return ClipRRect(
-        borderRadius: br,
-        child: Image.file(
-          File(localPath),
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          filterQuality: size <= 72 ? FilterQuality.low : FilterQuality.medium,
-          errorBuilder: (_, _, _) => fallback(),
-        ),
-      );
-    }
-    if (!normalized.startsWith('http')) {
-      meluneImageLog('[MELUNE v3] unusable cover url: "$trimmed"');
-      return fallback();
     }
 
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final decodePx = (size.isFinite && size > 0 ? size * dpr : 256.0)
         .round()
         .clamp(96, 1024);
+    final fq = size <= 72 ? FilterQuality.low : FilterQuality.medium;
+
+    if (normalized.startsWith('data:image/')) {
+      final bytes = _tryDecodeDataUri(normalized);
+      if (bytes == null) return fallback();
+      return ClipRRect(
+        borderRadius: br,
+        child: Image.memory(
+          bytes,
+          width: size,
+          height: size,
+          cacheWidth: decodePx,
+          cacheHeight: decodePx,
+          filterQuality: fq,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (_, _, _) => fallback(),
+        ),
+      );
+    }
+
+    // 本地曲目的内嵌封面由原生侧抽出来落成沙箱文件，回传 file:// 路径，
+    // 远程封面走自建磁盘缓存（MeluneNetworkImage），本地文件走 Image.file，这里单独走 Image.file。
+    if (normalized.startsWith('file://') ||
+        normalized.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(normalized)) {
+      String path = normalized;
+      if (normalized.startsWith('file://')) {
+        try {
+          path = Uri.parse(normalized).toFilePath();
+        } catch (_) {
+          path = normalized.replaceFirst('file://', '');
+        }
+      }
+      meluneImageLog('[MELUNE v3] art local size=${size.round()} $path');
+      return ClipRRect(
+        borderRadius: br,
+        child: Image.file(
+          File(path),
+          width: size,
+          height: size,
+          cacheWidth: decodePx,
+          cacheHeight: decodePx,
+          filterQuality: fq,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (_, _, _) => fallback(),
+        ),
+      );
+    }
+
+    if (normalized.startsWith('content://')) {
+      final immediate = _localBytesCache[normalized];
+      if (immediate != null) {
+        return ClipRRect(
+          borderRadius: br,
+          child: Image.memory(
+            immediate,
+            width: size,
+            height: size,
+            cacheWidth: decodePx,
+            cacheHeight: decodePx,
+            filterQuality: fq,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => fallback(),
+          ),
+        );
+      }
+      return FutureBuilder<Uint8List?>(
+        future: _loadContentBytes(normalized),
+        builder: (context, snap) {
+          final bytes = snap.data;
+          if (bytes == null || bytes.isEmpty) return fallback();
+          return ClipRRect(
+            borderRadius: br,
+            child: Image.memory(
+              bytes,
+              width: size,
+              height: size,
+              cacheWidth: decodePx,
+              cacheHeight: decodePx,
+              filterQuality: fq,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) => fallback(),
+            ),
+          );
+        },
+      );
+    }
+
+    if (!normalized.startsWith('http')) {
+      meluneImageLog('[MELUNE v3] unusable cover url: "$trimmed"');
+      return fallback();
+    }
+
     meluneImageLog('[MELUNE v3] art net size=${size.round()} hash=${normalized.hashCode}');
 
     return ClipRRect(
@@ -325,7 +451,7 @@ class MeluneArtwork extends StatelessWidget {
         height: size,
         memCacheWidth: decodePx,
         memCacheHeight: decodePx,
-        filterQuality: size <= 72 ? FilterQuality.low : FilterQuality.medium,
+        filterQuality: fq,
         fit: BoxFit.cover,
         fadeInDuration: const Duration(milliseconds: 140),
         placeholder: (_, _) => fallback(),
@@ -522,38 +648,80 @@ class MeluneTrackRow extends StatelessWidget {
   }
 }
 
-/// Open full-screen Apple Music NowPlaying stage with transparent route so pull-down
-/// reveals the real underlying page smoothly (ZERO black background!).
-Future<void> showNowPlayingStageRoute(BuildContext context) {
-  return Navigator.of(context, rootNavigator: true).push<void>(
-    PageRouteBuilder<void>(
-      opaque: false,
-      barrierColor: const Color(0x00000000),
-      transitionDuration: const Duration(milliseconds: 360),
-      reverseTransitionDuration: const Duration(milliseconds: 260),
-      pageBuilder: (routeCtx, _, _) => RepaintBoundary(
-        child: Surface(
-          color: const Color(0x00000000),
-          child: NowPlayingStage(
-            onDismiss: () => Navigator.of(routeCtx).maybePop(),
-          ),
+/// Vertical modal overlay route for NowPlayingStage that intentionally returns
+/// `canTransitionFrom => false` so underlying `appleSlideRoute` pages (DailyRecommend / Playlist)
+/// NEVER play a horizontal `-0.24` parallax shift behind NowPlayingStage when opening or
+/// pulling down (Fixes #137)!
+class _NowPlayingOverlayRoute extends PageRoute<void> {
+  _NowPlayingOverlayRoute();
+
+  @override
+  bool get opaque => false;
+
+  @override
+  bool get barrierDismissible => false;
+
+  @override
+  Color? get barrierColor => null;
+
+  @override
+  String? get barrierLabel => null;
+
+  @override
+  bool get maintainState => true;
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 340);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  bool canTransitionFrom(TransitionRoute<dynamic> previousRoute) => false;
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    return RepaintBoundary(
+      child: Surface(
+        color: const Color(0x00000000),
+        child: NowPlayingStage(
+          onDismiss: () => Navigator.of(context).maybePop(),
         ),
       ),
-      transitionsBuilder: (_, anim, _, child) {
-        final curved = CurvedAnimation(
-          parent: anim,
-          curve: Curves.easeOutQuart,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(0, 1),
-            end: Offset.zero,
-          ).animate(curved),
-          child: child,
-        );
-      },
-    ),
+    );
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutQuart,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(0, 1),
+        end: Offset.zero,
+      ).animate(curved),
+      child: child,
+    );
+  }
+}
+
+/// Open full-screen Apple Music NowPlaying stage with transparent route so pull-down
+/// reveals the real underlying page smoothly (ZERO black background & ZERO slide-back leak!).
+Future<void> showNowPlayingStageRoute(BuildContext context) {
+  return Navigator.of(context, rootNavigator: true).push<void>(
+    _NowPlayingOverlayRoute(),
   );
 }
 

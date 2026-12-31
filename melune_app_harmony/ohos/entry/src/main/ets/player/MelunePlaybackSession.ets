@@ -203,8 +203,24 @@ export class MelunePlaybackSession {
     this.running = false;
   }
 
-  /** 切歌时更新元数据（标题/歌手/专辑/时长/封面），锁屏与播控中心都读这里。 */
-  updateMetadata(title: string, artist: string, album: string, durationMs: number): void {
+  /**
+   * 暂停收卡的 2 分钟宽限期要靠这里撑住。
+   * 实测：一暂停（音频停、胶囊撤）系统就把我们进程扔进 /Frozen，进程里的定时器全部停摆，
+   * 所以「暂停满 2 分钟再收卡」在纯进程内定时器上根本走不完。暂停期间把长时任务继续挂着，
+   * 进程才不会被冻，卡片的 2 分钟计时才有机会跑完、把最后一帧静止态推下去；收完立刻放掉。
+   */
+  async holdForCollapse(on: boolean): Promise<void> {
+    if (on) {
+      // 系统可能在音频停掉时已经把这枚长时任务收回了，而我们的 running 还停在 true，
+      // startRunning() 会直接早退。这里先清标记再申请；真还在跑就吃 9800005 当成已在跑。
+      this.running = false;
+      await this.startRunning();
+    } else {
+      await this.stopRunning();
+    }
+  }
+
+  /** 切歌时更新元数据（标题/歌手/专辑/时长/封面），锁屏与播控中心都读这里。 */  updateMetadata(title: string, artist: string, album: string, durationMs: number): void {
     this.ensureSessionAsync();
     // 有新歌进来就说明不是「停播收摊」状态了，状态推送重新放行
     this.stopped = false;

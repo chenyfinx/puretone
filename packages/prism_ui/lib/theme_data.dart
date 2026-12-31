@@ -59,6 +59,7 @@ ColorScheme _defaultScheme(Brightness brightness) =>
     family: display ? 'CupertinoSystemDisplay' : 'CupertinoSystemText',
     fallback: null,
   ),
+  TargetPlatform.ohos => (family: 'HarmonyOS Sans', fallback: null),
   TargetPlatform.macOS => (
     family: '.AppleSystemUIFont',
     fallback: const ['PingFang SC', 'SF Pro Display', 'SF Pro Text'],
@@ -67,6 +68,7 @@ ColorScheme _defaultScheme(Brightness brightness) =>
     family: 'Segoe UI Variable',
     fallback: const ['Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC'],
   ),
+
   TargetPlatform.linux => (family: 'Roboto', fallback: _linuxFallback),
 };
 

@@ -2811,7 +2811,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     return widget.playlist.isFavorite ||
         (widget.playlist.listId != null &&
             widget.playlist.listId == app.favoriteListId) ||
-        widget.playlist.name == '我喜欢';
+        widget.playlist.name.startsWith('我喜欢');
   }
 
   String _cacheKey(MeluneAppState app) => _isFavoritesPlaylist(app)
@@ -2841,8 +2841,13 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         _loading = false;
       });
       app.rememberPlaylistCoverFromSongs(widget.playlist, cached);
-      // Skip network completely while cache is fresh (<5 min) unless user forced refresh!
-      if (!force && app.isPlaylistCacheFresh(key)) {
+      // Skip network completely when snapshot matches cloud count/version unless forced!
+      if (!force &&
+          app.isPlaylistCacheFresh(
+            key,
+            expectedCount: widget.playlist.songCount,
+            expectedTotalVer: widget.playlist.totalVer,
+          )) {
         return;
       }
     }
@@ -2881,10 +2886,20 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         if (res.songs.isNotEmpty) {
           // 回写首曲封面，资料库歌单卡不用再单独拉一次。
           app.rememberPlaylistCoverFromSongs(widget.playlist, res.songs);
+          final reportedTotal = math.max(res.total, widget.playlist.songCount);
           if (isFav) {
-            app.syncFavoritesFromFullList(res.songs, total: res.total);
+            app.syncFavoritesFromFullList(
+              res.songs,
+              total: reportedTotal,
+              totalVer: widget.playlist.totalVer,
+            );
           } else {
-            app.cachePlaylistTracks(key, res.songs, total: res.total);
+            app.cachePlaylistTracks(
+              key,
+              res.songs,
+              total: reportedTotal,
+              totalVer: widget.playlist.totalVer,
+            );
           }
         }
       } else {
@@ -3721,7 +3736,11 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                                     horizontalPadding: 20,
                                     onTap: () {
                                       if (visibleSongs.isNotEmpty) {
-                                        app.playQueue(visibleSongs, 0);
+                                        app.playQueue(
+                                          visibleSongs,
+                                          0,
+                                          resetSequentialMode: true,
+                                        );
                                       }
                                     },
                                   )
@@ -3734,7 +3753,11 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                                       height: 44,
                                       onTap: () {
                                         if (visibleSongs.isNotEmpty) {
-                                          app.playQueue(visibleSongs, 0);
+                                          app.playQueue(
+                                            visibleSongs,
+                                            0,
+                                            resetSequentialMode: true,
+                                          );
                                         }
                                       },
                                     ),
@@ -3744,6 +3767,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                                   AppleGlassPillButton(
                                     icon: CupertinoIcons.shuffle,
                                     label: '随机播放',
+                                    active: app.playMode == PlayMode.shuffle,
                                     height: 42,
                                     horizontalPadding: 18,
                                     onTap: () {
@@ -3761,6 +3785,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                                     child: AppleGlassPillButton(
                                       icon: CupertinoIcons.shuffle,
                                       label: '随机播放',
+                                      active: app.playMode == PlayMode.shuffle,
                                       height: 44,
                                       onTap: () {
                                         if (visibleSongs.isNotEmpty) {

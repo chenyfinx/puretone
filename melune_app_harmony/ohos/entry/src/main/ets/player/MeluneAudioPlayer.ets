@@ -43,6 +43,8 @@ export class MeluneAudioPlayer {
   private player: media.AVPlayer | undefined = undefined;
   private seq: number = 0;
   private wantPlay: boolean = false;
+  /** 最近一次 load 的源地址，用来判断「现在放的是不是就是这份成品」 */
+  private sourceUrlValue: string = '';
   private loopOne: boolean = false;
   private speedValue: number = 1;
   private volumeValue: number = 1;
@@ -257,6 +259,7 @@ export class MeluneAudioPlayer {
     this.stopTick();
     const p = this.player;
     this.player = undefined;
+    this.sourceUrlValue = '';
     this.playing = false;
     this.buffering = false;
     this.selectedAudioTrack = -1;
@@ -304,6 +307,7 @@ export class MeluneAudioPlayer {
   ): Promise<boolean> {
     await this.release();
     this.seq = trackSeq;
+    this.sourceUrlValue = url;
     this.wantPlay = autoPlay;
     this.positionMs = startPositionMs > 0 ? startPositionMs : 0;
     this.durationMs = 0;
@@ -378,6 +382,11 @@ export class MeluneAudioPlayer {
   /** 有没有真的加载着一路音源（卡片冷启播控据此决定是「原生直接播」还是「让 Dart 续播上一首」） */
   hasSource(): boolean {
     return this.player !== undefined;
+  }
+
+  /** 当前这路音源的地址（成品才是 fx 的 wav 路径，原声是网络/本地地址） */
+  sourceUrl(): string {
+    return this.sourceUrlValue;
   }
 
   /**

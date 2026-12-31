@@ -4,7 +4,7 @@ import { MethodCallHandler } from '@ohos/flutter_ohos/src/main/ets/plugin/common
 import { common } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, batteryInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { MeluneAudioPlayer, MelunePlaybackSnapshot } from './MeluneAudioPlayer';
 import { MelunePlaybackSession, MeluneMediaCommands } from './MelunePlaybackSession';
@@ -52,6 +52,22 @@ interface LastStream {
   /** 上次起播用的是哪份音效成品（整首已渲完的 WAV），冷启直接拿它起播就不用再换源 */
   fxPath?: string;
   ts?: number;
+}
+
+/** Dart 推来的「接下来要放的曲目」：地址已经换好，就等起播 */
+interface UpcomingTrack {
+  url: string;
+  cacheKey: string;
+  headers: Record<string, string>;
+  /** Dart 给的这首时长：预热烘头段时用它撑满整首，免得退回「整首处理」白烧几秒 CPU */
+  durationMs: number;
+}
+
+/** 预热就位的一份成品：cacheKey + 成品路径 + 本地源（整首补齐要用） */
+interface PreparedBake {
+  key: string;
+  dst: string;
+  src: string;
 }
 
 const LAST_STREAM_FILE: string = 'melune_v3_last_stream.json';
@@ -134,6 +150,12 @@ export class MelunePlayerChannel {
   private pendingRestDst: string = '';
   /** 正在播放的成品路径（EQ 生效时非空）；关掉 EQ 要退回原声 */
   private bakedPath: string = '';
+  /**
+   * 播放器「现在真正在放的那个文件」。bakedPath 只是「我们打算用哪份成品」，
+   * 会随着 Dart 重下参数（setBands / applySpatialEffect）被清掉；
+   * 冷启卡片已经在放的那份成品不能因为 bakedPath 被清而再换一次源。
+   */
+  private playingPath: string = '';
   private baking: boolean = false;
   /** 每次换歌/改参数都 ++，旧的任务回来就对不上号，直接丢弃 */
   private fxToken: number = 0;
@@ -158,6 +180,29 @@ export class MelunePlayerChannel {
   private lastStreamPlaying: boolean = false;
   /** 上一个有效时长：播完瞬间 duration 会归零，靠它判断「上次是不是放到结尾」 */
   private lastKnownDuration: number = 0;
+  /** Dart 随 loadAndPlay 给的这首时长（毫秒）：头段渲染用它撑满整首，避免退回「整首处理」 */
+  private trackDurationMs: number = 0;
+  /**
+   * 冷启「上次那首」的展示位置与时长：播放器里还没有音源时，卡片要显示这首歌停在原处，
+   * 而不是 0:00。真起播（loadAndPlay）后立刻清掉，交还给播放器快照。
+   */
+  private restoredPositionMs: number = 0;
+  private restoredDurationMs: number = 0;
+  /**
+   * 下一首预热：Dart 每次起播后会推来「接下来两首的可播地址」（syncUpcomingTracks）。
+   * 原生这边趁当前这首在放，把下一首的源先下好、头段先烘好 —— 切歌时直接以成品起播，
+   * 既没有「式样先干声再换源」，也没有那 300~1700ms 的头段渲染等待。
+   */
+  private upcoming: UpcomingTrack[] = [];
+  private prefetchingUpcoming: boolean = false;
+  /** 已经预热好的成品（最多两首）：切歌时按 cacheKey 命中就直接以它起播 */
+  private prepared: PreparedBake[] = [];
+  /**
+   * 预热时源地址可能已经过期（酷狗/咪咕的直链带时效，暂停十几分钟后就不能下了）。
+   * 原生这边没法重新签名，只能回头求 Dart 重新取一次址；同一个 key 20s 内不重复求。
+   */
+  private staleAskedKey: string = '';
+  private staleAskedAt: number = 0;
 
   constructor(engine: FlutterEngine, ctx: common.UIAbilityContext) {
     this.engine = engine;
@@ -232,6 +277,11 @@ export class MelunePlayerChannel {
       hilog.error(0x0D00, TAG, 'audiofx init failed %{public}s', `${err.code}`);
     }
 
+    // 冷启先把「上次那首」的歌名/歌手/封面/时长补上，再让卡片桥开工：
+    // 播放器里这时还没有音源，但上次是暂停着退出的，卡片不该显示「未在播放」。
+    // 必须在 cardBridge.start() 之前做，否则第一拍推出去的就是空快照。
+    this.hydrateLastStreamMeta();
+
     // 桌面卡片：每秒把播放态落盘并推给已放置的卡片（卡片进程读同一份沙箱文件）
     try {
       this.cardBridge = new MeluneCardBridge(this.ctx, new PlayerCardHost(this));
@@ -300,10 +350,16 @@ export class MelunePlayerChannel {
   }
 
   cardDurationMs(): number {
+    if (!this.player.hasSource() && this.restoredDurationMs > 0) {
+      return this.restoredDurationMs;
+    }
     return this.player.snapshot().durationMs;
   }
 
   cardPositionMs(): number {
+    if (!this.player.hasSource() && this.restoredDurationMs > 0) {
+      return this.restoredPositionMs;
+    }
     return this.player.snapshot().positionMs;
   }
 
@@ -365,6 +421,15 @@ export class MelunePlayerChannel {
       const err = e as BusinessError;
       hilog.warn(0x0D00, TAG, `last stream write failed %{public}s`, err.message);
     }
+  }
+
+  /** 只留文件名，diag 里看谁是谁 */
+  private baseName(path: string): string {
+    if (path.length === 0) {
+      return '-';
+    }
+    const i: number = path.lastIndexOf('/');
+    return i >= 0 ? path.substring(i + 1) : path;
   }
 
   /** 真机 hilog 会被 LOGLIMIT 丢行，关键链路另写一份文件，验收时直接看这个 */
@@ -557,6 +622,46 @@ export class MelunePlayerChannel {
   }
 
   /**
+   * 冷启时只补「上次那首」的展示信息，不碰播放器：
+   * 上次是暂停/被杀时停在那首歌上，卡片、锁屏、状态栏都应该继续显示它，
+   * 而不是一句「未在播放」。地址过期（TTL）就不补，避免挂一首早就放不了的旧歌。
+   * 注意这里绝不能设音源 —— 设了卡片就会认为「能直接播」，可 EQ 成品还没烘，
+   * 点下去先出干声再换源，正是要消掉的那次多余换源。
+   */
+  private hydrateLastStreamMeta(): void {
+    if (this.currentTitle.length > 0) {
+      return;
+    }
+    const data: LastStream | undefined = this.readLastStream();
+    if (data === undefined) {
+      return;
+    }
+    const title: string = data.title === undefined ? '' : `${data.title}`;
+    const url: string = data.url === undefined ? '' : `${data.url}`;
+    if (title.length === 0 || url.length === 0) {
+      return;
+    }
+    const ts: number = data.ts === undefined ? 0 : data.ts;
+    if (ts > 0 && Date.now() - ts > LAST_STREAM_TTL_MS) {
+      this.diag('last stream meta skipped: stale');
+      return;
+    }
+    const durationMs: number = data.durationMs === undefined ? 0 : data.durationMs;
+    this.currentTitle = title;
+    this.currentArtist = data.artist === undefined ? '' : `${data.artist}`;
+    this.currentAlbum = data.album === undefined ? '' : `${data.album}`;
+    this.currentCoverUrl = data.coverUrl === undefined ? '' : `${data.coverUrl}`;
+    this.lastKnownDuration = durationMs;
+    const posMs: number = data.positionMs === undefined ? 0 : data.positionMs;
+    this.restoredDurationMs = durationMs;
+    // 上次已经贴到结尾（放完才退出）：位置给 0，跟 tryCardFastStart 的从头播保持一致
+    this.restoredPositionMs = durationMs > 0 && posMs > durationMs - 2000 ? 0 : posMs;
+    this.session.updateMetadata(this.currentTitle, this.currentArtist, this.currentAlbum, durationMs);
+    this.session.setCoverUrl(this.currentCoverUrl);
+    this.diag(`last stream meta title=${this.currentTitle} dur=${durationMs}`);
+  }
+
+  /**
    * 卡片冷启动点播放：拿上次的地址与进度直接起播。
    * 返回 true 表示已经由原生接住（不再让 Dart 去重载）。
    */
@@ -616,21 +721,33 @@ export class MelunePlayerChannel {
     this.trackSeqCur += 1;
     const seq: number = this.trackSeqCur;
     let cached: string = this.cachedBakeFor(this.fxCacheKey);
+    let via: string = 'canonical';
     if (cached.length === 0) {
       // 冷启时音效内核还没起来，cachedBakeFor 会被 fxReady 挡住；
-      // 但上次起播用过的成品路径就记在 last_stream 里，文件在就直接用它（整首已渲完才带 .full）
+      // 先用落盘的 fxstate 算「这套参数」的 canonical 成品（和后台 bake 的 dst 同名，免得二次换源）。
+      const predicted: string = this.predictedBakedPath(this.fxCacheKey);
+      if (predicted.length > 0) {
+        cached = predicted;
+        via = 'fxstate';
+      }
+    }
+    if (cached.length === 0) {
+      // 最后才退回 last_stream 里的 bakedPath（可能是旧参数渲的，bake 时通常会再校正一次）
       const fxPath: string = data.fxPath === undefined ? '' : `${data.fxPath}`;
       if (fxPath.length > 0 && this.isFxFileFilled(fxPath)) {
         cached = fxPath;
+        via = 'last';
       }
     }
     hilog.info(0x0D00, TAG,
-      `card fast start seq=${seq} start=${startMs} cached=${cached.length > 0 ? 1 : 0} ` +
+      `card fast start seq=${seq} start=${startMs} cached=${cached.length > 0 ? 1 : 0} via=${via} ` +
       `age=${ts > 0 ? Math.round((Date.now() - ts) / 1000) : -1}s`);
-    this.diag(`fast start seq=${seq} start=${startMs} cached=${cached.length > 0 ? 1 : 0}`);
+    this.diag(`fast start seq=${seq} start=${startMs} cached=${cached.length > 0 ? 1 : 0} via=${via}`);
+    this.diag(`fast sig=${this.fx.signature()} ready=${this.fxReady ? 1 : 0} picked=${this.baseName(cached)}`);
     if (cached.length > 0) {
       // 这首以前渲过成品：直接放带音效的版本，又快又不干
       this.bakedPath = cached;
+      this.playingPath = cached;
       this.player.load(cached, {}, startMs, true, seq).catch((e: Object) => {
         hilog.warn(0x0D00, TAG, 'card fast start (cached) failed');
       });
@@ -852,6 +969,11 @@ export class MelunePlayerChannel {
       this.currentCoverUrl = cov === undefined || cov === null ? '' : `${cov}`;
       const d = m.get('durationMs');
       const durationMs = typeof d === 'number' ? (d as number) : 0;
+      if (durationMs > 0) {
+        // 交给头段渲染撑满整首：解封装器对部分酷狗 FLAC 给不出时长，
+        // 拿不到就会退回「整首处理」（实测 2.8s 白等），有 Dart 给的时长就不会。
+        this.trackDurationMs = durationMs;
+      }
       this.session.updateMetadata(this.currentTitle, this.currentArtist, this.currentAlbum, durationMs);
       // 锁屏/播控中心的封面也走会话：这里把封面地址交给它，解码成 PixelMap 再推
       this.session.setCoverUrl(this.currentCoverUrl);
@@ -880,6 +1002,9 @@ export class MelunePlayerChannel {
     const cacheKeyArg = this.strArg(call, 'cacheKey', '');
     this.fxCacheKey = cacheKeyArg.length > 0 ? cacheKeyArg : url;
     this.readMetadata(call);
+    // 真音源进来了：冷启补的那份「上次那首」展示位置交还给播放器快照
+    this.restoredPositionMs = 0;
+    this.restoredDurationMs = 0;
     const headers = this.headerRecord(call);
     // 换歌：上一首的渲染任务作废，成品缓存留着（同一首再放就能直接用）
     this.trackSeqCur = trackSeq;
@@ -902,6 +1027,7 @@ export class MelunePlayerChannel {
       `eq=${fxOn ? 1 : 0} cached=${cached.length > 0 ? 1 : 0}`);
     if (cached.length > 0) {
       this.bakedPath = cached;
+      this.playingPath = cached;
       this.player.load(cached, {}, startPositionMs, autoPlay, trackSeq)
         .then((ok: boolean) => {
           result.success(ok);
@@ -912,7 +1038,29 @@ export class MelunePlayerChannel {
         });
       return;
     }
+    // 上一首播放期间已经把这首的源下好、头段烘好：直接以成品起播，
+    // 既不「先干声再换源」，也不用现场等 300~1700ms 的头段渲染。
+    const pref = this.prefetchFor(this.fxCacheKey, startPositionMs);
+    if (fxOn && pref !== undefined) {
+      this.bakedPath = pref.dst;
+      this.playingPath = pref.dst;
+      this.pendingRestSrc = pref.src;
+      this.pendingRestDst = pref.dst;
+      this.diag(`fast start via=prefetch dst=${this.baseName(pref.dst)}`);
+      // 预热的只有头段：起播稳下来就把整首补齐，否则下次冷启点卡还是一样得重烘
+      this.flushPendingRest(2500);
+      this.player.load(pref.dst, {}, startPositionMs, autoPlay, trackSeq)
+        .then((ok: boolean) => {
+          result.success(ok);
+        })
+        .catch((e: Object) => {
+          hilog.error(0x0D00, TAG, 'loadAndPlay (prefetch) threw');
+          result.success(false);
+        });
+      return;
+    }
     this.bakedPath = '';
+    this.playingPath = '';
     if (fxOn) {
       // 音效开着但这一首还没成品：起播前先把头段渲出来，直接「以成品起播」（全程只 load 一次）。
       // 之前是「先播原声、后台渲、不换源」，代价就是切歌后音效听着失效、必须手动再选一次音效 ——
@@ -948,7 +1096,7 @@ export class MelunePlayerChannel {
       if (src.length === 0) {
         throw new Error('source not localizable');
       }
-      const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, startPositionMs, 45000, 0);
+      const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, startPositionMs, 45000, this.trackDurationMs);
       if (token !== this.fxToken) {
         result.success(false);
         return;
@@ -960,11 +1108,16 @@ export class MelunePlayerChannel {
       hilog.info(0x0D00, TAG,
         `eq prebake ${Date.now() - startedAt}ms head=${headMs}ms seq=${trackSeq} -> play baked`);
       this.bakedPath = dst;
+      this.playingPath = dst;
       this.pendingRestSrc = src;
       this.pendingRestDst = dst;
       const ok = await this.player.load(dst, {}, startPositionMs, autoPlay, trackSeq);
       result.success(ok);
       this.emitEqState(true, false, '');
+      // 起播稳下来就把整首补齐（只写缓存不换源），下次冷启/再放直接命中成品
+      if (ok) {
+        this.flushPendingRest(2500);
+      }
     } catch (e) {
       const err = e as BusinessError;
       hilog.warn(0x0D00, TAG, `eq prebake failed, fallback raw %{public}s`, `${err.message}`);
@@ -974,6 +1127,7 @@ export class MelunePlayerChannel {
       }
       this.fx.removeQuiet(dst);
       this.bakedPath = '';
+      this.playingPath = '';
       this.player.load(url, headers, startPositionMs, autoPlay, trackSeq)
         .then((ok: boolean) => {
           result.success(ok);
@@ -1019,6 +1173,25 @@ export class MelunePlayerChannel {
     }
   }
 
+  /**
+   * 后台烘培（下一首预热 / 整曲补齐）值不值得干：低电又没充电就先省电，
+   * 播放本身不受影响，等用户回到主界面或充上电，下一次推 upcoming 会重新排上。
+   */
+  private powerOkForBake(): boolean {
+    try {
+      const soc: number = batteryInfo.batterySOC;
+      if (soc < 0) {
+        return true;
+      }
+      const status: number = batteryInfo.chargingStatus;
+      // ChargingStatus: 0 NONE / 1 ENABLE / 2 DISABLE / 3 FULL（这个 SDK 没导出枚举，只能比数字）
+      const charging: boolean = status === 1 || status === 3;
+      return charging || soc >= 20;
+    } catch (e) {
+      return true;
+    }
+  }
+
   /** 同一首歌 + 同一套参数是否已有完整成品（有就直接拿起播，不用换源） */
   private cachedBakeFor(cacheKey: string): string {
     if (!this.fxReady || cacheKey.length === 0 || !this.fx.isActive()) {
@@ -1026,6 +1199,266 @@ export class MelunePlayerChannel {
     }
     try {
       const path = this.fx.cachePath(this.fx.cacheNameFor(cacheKey));
+      return this.fx.isFilled(path) ? path : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 读 syncUpcomingTracks 送来的 entries（Flutter 侧传 List<Map>，到这边是 Array of Map） */
+  private parseUpcoming(call: MethodCall): UpcomingTrack[] {
+    const out: UpcomingTrack[] = [];
+    const raw: ESObject = call.argument('entries');
+    if (!(raw instanceof Array)) {
+      return out;
+    }
+    const list = raw as Array<Object>;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!(item instanceof Map)) {
+        continue;
+      }
+      const m = item as Map<Object, Object>;
+      const urlValue: Object | undefined = m.get('url');
+      const url = urlValue === undefined || urlValue === null ? '' : `${urlValue}`;
+      if (url.length === 0) {
+        continue;
+      }
+      const keyValue: Object | undefined = m.get('cacheKey');
+      const cacheKey = keyValue === undefined || keyValue === null ? '' : `${keyValue}`;
+      const headers: Record<string, string> = {};
+      const h = m.get('headers');
+      if (h instanceof Map) {
+        (h as Map<Object, Object>).forEach((value: Object, key: Object) => {
+          headers[`${key}`] = `${value}`;
+        });
+      }
+      let durationMs = 0;
+      const meta = m.get('metadata');
+      if (meta instanceof Map) {
+        const d = (meta as Map<Object, Object>).get('durationMs');
+        if (typeof d === 'number') {
+          durationMs = d as number;
+        }
+      }
+      out.push({ url: url, cacheKey: cacheKey, headers: headers, durationMs: durationMs } as UpcomingTrack);
+      if (out.length >= 2) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  private schedulePrefetch(delayMs: number): void {
+    setTimeout(() => {
+      this.runPrefetch().catch((e: Object) => {
+        hilog.warn(0x0D00, TAG, 'prefetch threw');
+      });
+    }, delayMs);
+  }
+
+  /**
+   * 下一首（以及第二首）预热：把本地源下好、头段（前 45s）先烘到成品缓存里。
+   * 全程只写缓存和索引表，不碰当前播放的 srcLocal / fxCacheKey / bakedPath。
+   * 两首串行做：先保证真正的下一首就位，再做后面那首——连点两次「下一首」也能立刻出声。
+   */
+  private async runPrefetch(): Promise<void> {
+    if (this.prefetchingUpcoming || !this.fxReady || !this.fx.isActive() || this.upcoming.length === 0) {
+      return;
+    }
+    if (!this.powerOkForBake()) {
+      this.diag('prefetch skip power');
+      return;
+    }
+    this.prefetchingUpcoming = true;
+    try {
+      for (let i = 0; i < this.upcoming.length; i++) {
+        const item: UpcomingTrack = this.upcoming[i];
+        if (item.cacheKey.length === 0 || item.cacheKey === this.fxCacheKey) {
+          continue;
+        }
+        if (this.findPrepared(item.cacheKey) !== undefined) {
+          continue;
+        }
+        if (this.prepared.length >= 2) {
+          // 只留两首：切了歌之后旧的就没用了
+          this.prepared.splice(0, this.prepared.length - 1);
+        }
+        await this.prefetchOne(item);
+      }
+    } finally {
+      this.prefetchingUpcoming = false;
+    }
+  }
+
+  /** 预热单首：最多试两次（第一次多是网络/CDN 抖动），成功或判定不用再试就返回 */
+  private async prefetchOne(item: UpcomingTrack): Promise<void> {
+    const token = this.fxToken;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        if (!this.powerOkForBake() || token !== this.fxToken) {
+          return;
+        }
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(resolve, 1200);
+        });
+      }
+      const done: boolean = await this.prefetchAttempt(item, token);
+      if (done) {
+        return;
+      }
+    }
+  }
+
+  /** 一次预热尝试：源（优先复用索引）→ 45s 头段成品；返回 true = 不用再试 */
+  private async prefetchAttempt(item: UpcomingTrack, token: number): Promise<boolean> {
+    let dst = '';
+    try {
+      dst = this.fx.cachePath(this.fx.cacheNameFor(item.cacheKey));
+      if (this.fx.isFilled(dst)) {
+        this.prepared.push({ key: item.cacheKey, dst: dst, src: this.findCachedFxSrc(item.cacheKey) } as PreparedBake);
+        this.diag(`prefetch hit filled ${this.baseName(dst)}`);
+        return true;
+      }
+    } catch (e) {
+      return true;
+    }
+    const startedAt = Date.now();
+    try {
+      // 源优先复用索引里已经下过的（同一首再切回来就不用重下 25MB）
+      let src = this.findCachedFxSrc(item.cacheKey);
+      if (src.length === 0) {
+        this.diag(`prefetch src download ${item.cacheKey}`);
+        src = await this.fx.ensureLocalFile(item.url, item.headers);
+      }
+      if (src.length === 0) {
+        throw new Error('source not localizable');
+      }
+      if (token !== this.fxToken) {
+        return true;
+      }
+      this.rememberFxSrc(item.cacheKey, src);
+      const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, 0, 45000, item.durationMs);
+      if (token !== this.fxToken) {
+        return true;
+      }
+      if (!res.ok) {
+        throw new Error(res.error);
+      }
+      this.prepared.push({ key: item.cacheKey, dst: dst, src: src } as PreparedBake);
+      this.diag(`prefetch ok ${Date.now() - startedAt}ms key=${item.cacheKey} dst=${this.baseName(dst)} n=${this.prepared.length}`);
+      return true;
+    } catch (e) {
+      const err = e as BusinessError;
+      this.diag(`prefetch failed ${item.cacheKey} code=${err.code} ${err.message}`);
+      this.fx.removeQuiet(dst);
+      // 下不下来的最常见原因是直链过期（不是网络抖动），本地重试同一个 URL 没意义，
+      // 让 Dart 重新取一次址再推 upcoming，下一次预热才有活路。
+      // 真发出去就不用本地再试了：Dart 那边 3s 后会带新地址重推，重新排一轮预热。
+      return this.askUpcomingRefresh(item.cacheKey);
+    }
+  }
+
+  /** 求 Dart 重新取址：同一首 20s 内只求一次，避免坏源把通道刷爆；返回 true = 这次真发出去了 */
+  private askUpcomingRefresh(cacheKey: string): boolean {
+    const now = Date.now();
+    if (cacheKey === this.staleAskedKey && now - this.staleAskedAt < 20000) {
+      return false;
+    }
+    this.staleAskedKey = cacheKey;
+    this.staleAskedAt = now;
+    try {
+      const channel = this.methodChannel;
+      if (channel === undefined) {
+        return false;
+      }
+      this.diag(`prefetch stale ask key=${cacheKey}`);
+      channel.invokeMethod('upcomingStale', { 'cacheKey': cacheKey });
+      return true;
+    } catch (e) {
+      hilog.warn(0x0D00, TAG, 'upcomingStale threw');
+      return false;
+    }
+  }
+
+  private findPrepared(cacheKey: string): PreparedBake | undefined {
+    for (let i = 0; i < this.prepared.length; i++) {
+      if (this.prepared[i].key === cacheKey) {
+        return this.prepared[i];
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 切歌时能不能直接用预热的成品：cacheKey 对上、算出来的成品名也必须是同一个文件
+   * （用户中途改了音效参数 → 名字变了 → 这里自然落空，退回现场渲染）。
+   * 头段是从 0 开始烘的，所以只允许「从头起播」用。命中后从表里摘掉，不重复用。
+   */
+  private prefetchFor(cacheKey: string, startPositionMs: number): PreparedBake | undefined {
+    if (startPositionMs > 800) {
+      return undefined;
+    }
+    const hit = this.findPrepared(cacheKey);
+    if (hit === undefined) {
+      return undefined;
+    }
+    try {
+      const canonical = this.fx.cachePath(this.fx.cacheNameFor(cacheKey));
+      if (canonical !== hit.dst) {
+        return undefined;
+      }
+      fileIo.accessSync(hit.dst);
+    } catch (e) {
+      return undefined;
+    }
+    this.prepared = this.prepared.filter((p: PreparedBake) => p.key !== cacheKey);
+    return hit;
+  }
+
+  /**
+   * 冷启（fx.init() 还没跑完）时用：从落盘的 fxstate 推出「当前参数签名」，
+   * 算出这套参数对应的 canonical 成品名，文件齐就返回。
+   *
+   * 为什么需要它：卡片冷启比音效内核就绪更早，cachedBakeFor 会被 fxReady 挡住，
+   * 老代码只能退回 last_stream 里记的上一个 bakedPath——那可能是「另一套参数」渲出来的文件，
+   * 于是后台 bake 又算出一个 canonical dst（same=0），起播 0.6~0.8s 后又换一次源。
+   * 这里提前对齐成同一个文件，bake 时 same=1，就不会多换一次。
+   */
+  private predictedBakedPath(cacheKey: string): string {
+    if (cacheKey.length === 0) {
+      return '';
+    }
+    try {
+      const raw: string = fileIo.readTextSync(`${this.ctx.filesDir}/${FXSTATE_FILE}`);
+      if (raw.length === 0) {
+        return '';
+      }
+      const data: FxStateFile = JSON.parse(raw) as FxStateFile;
+      if (data === undefined || data === null) {
+        return '';
+      }
+      const bands: number[] = data.bands === undefined ? [] : data.bands;
+      const wet: number = data.wet === undefined ? 1 : data.wet;
+      let irPath: string = data.path === undefined ? '' : `${data.path}`;
+      if (irPath.length > 0) {
+        // 和 restoreFxState 保持一致：脉冲文件没了就当没开空间音效
+        let exists: boolean = false;
+        try {
+          exists = fileIo.accessSync(irPath);
+        } catch (e) {
+          exists = false;
+        }
+        if (!exists) {
+          irPath = '';
+        }
+      }
+      if (bands.length === 0 && irPath.length === 0) {
+        // 干声（没开音效）不需要成品，走原声更省事
+        return '';
+      }
+      const sig: string = `${bands.join(',')}|${irPath}|${Math.round(wet * 100)}`;
+      const path: string = this.fx.cachePath(this.fx.nameWithSig(cacheKey, sig));
       return this.fx.isFilled(path) ? path : '';
     } catch (e) {
       return '';
@@ -1081,9 +1514,20 @@ export class MelunePlayerChannel {
       return;
     }
     const dst = this.fx.cachePath(this.fx.cacheNameFor(this.fxCacheKey));
+    // 「现在放的就是这个成品」就先归零：不管它是整首成品还是刚渲的头段，
+    // 都不该为了同一套参数再渲一遍、再换一次源（冷启卡片就是踩的这条）。
+    const sameNow: boolean = this.bakedPath === dst || this.player.sourceUrl() === dst;
+    if (sameNow) {
+      this.diag(`bake skip same ${this.baseName(dst)}`);
+      this.bakedPath = dst;
+      this.pendingRestDst = this.fx.isFilled(dst) ? '' : dst;
+      return;
+    }
     if (this.fx.isFilled(dst)) {
-      this.diag(`bake dst filled swap=${allowSwap ? 1 : 0} same=${this.bakedPath === dst ? 1 : 0}`);
-      if (allowSwap && this.bakedPath !== dst) {
+      this.diag(`bake dst filled swap=${allowSwap ? 1 : 0} ` +
+        `sig=${this.fx.signature()} baked=${this.baseName(this.bakedPath)} ` +
+        `dst=${this.baseName(dst)}`);
+      if (allowSwap) {
         await this.swapTo(dst, snap.positionMs, 'cached');
       }
       return;
@@ -1129,7 +1573,8 @@ export class MelunePlayerChannel {
         const snapNow: MelunePlaybackSnapshot = this.player.snapshot();
         await this.swapTo(dst, snapNow.positionMs, 'head-fallback');
       }
-      this.flushPendingRest();
+      // 整首立刻排队补：晚 2.5s 动手，等这次换源/起播彻底稳下来，别跟解码抢第一秒
+      this.flushPendingRest(2500);
     } catch (e) {
       const err = e as BusinessError;
       hilog.error(0x0D00, TAG, 'eq bake threw %{public}s', `${err.code}`);
@@ -1143,6 +1588,7 @@ export class MelunePlayerChannel {
   private async swapTo(dst: string, positionMs: number, why: string): Promise<void> {
     const previous = this.bakedPath;
     this.bakedPath = dst;
+    this.playingPath = dst;
     try {
       await this.player.load(dst, {}, positionMs, true, this.trackSeqCur);
       if (previous.length > 0 && previous !== dst) {
@@ -1155,18 +1601,32 @@ export class MelunePlayerChannel {
       hilog.error(0x0D00, TAG, `eq swap failed ${err.code}`);
       this.diag(`swap failed ${err.code}`);
       this.bakedPath = previous;
+      this.playingPath = previous;
     }
   }
 
   /**
    * 补齐整首（只写缓存文件，不换源）。
-   * 播放中不跑：native 解码整首会吃满 CPU，正是「听着听着顿一下」的来源；暂停/播完再补。
+   * 以前只在暂停/播完才补，结果「暂停一下就退出」根本等不到整曲渲完，
+   * 下次冷启点卡只能重烘头段，又变成先干声 1s 再换源。
+   * 现在改成分两档：暂停/播完立刻补；正在播也补，但要等换源稳定（`restDelayMs`）后再动手 ——
+   * 实测整曲渲染只吃几秒 CPU（45s 头段 267~1016ms），比一次 0.8s 干声换源划算得多。
    */
-  private flushPendingRest(): void {
+  private flushPendingRest(restDelayMs: number = 0): void {
     if (this.pendingRestSrc.length === 0 || this.pendingRestDst.length === 0) {
       return;
     }
-    if (this.player.isPlaying() || this.baking || !this.fxReady) {
+    if (this.baking || !this.fxReady) {
+      return;
+    }
+    if (!this.powerOkForBake()) {
+      this.diag('rest skip power');
+      return;
+    }
+    if (restDelayMs > 0) {
+      setTimeout(() => {
+        this.flushPendingRest();
+      }, restDelayMs);
       return;
     }
     const src = this.pendingRestSrc;
@@ -1494,11 +1954,18 @@ export class MelunePlayerChannel {
       case 'setIgnoreBriefAudioFocusLoss':
       case 'setAudioCacheMaxMb':
       case 'clearAudioCache':
-      case 'syncUpcomingTracks':
       case 'setExternalLyricsConfig':
         // 记下来不影响播放；鸿蒙这边响度/过渡这些先不做，EQ 已经走 native 内核
         result.success(true);
         return;
+      case 'syncUpcomingTracks': {
+        this.upcoming = this.parseUpcoming(call);
+        this.diag(`upcoming n=${this.upcoming.length} first=${this.upcoming.length > 0 ? this.upcoming[0].cacheKey : '-'}`);
+        // 起播后 3s 再动：先把这一首播出声，别跟起播抢 CPU 和带宽
+        this.schedulePrefetch(3000);
+        result.success(true);
+        return;
+      }
       case 'getAudioCacheStats': {
         const stats = new Map<string, Object>();
         stats.set('usedBytes', 0);
@@ -1735,8 +2202,14 @@ export class MelunePlayerChannel {
     }
   }
 
-  async shutdown(): Promise<void> {
-    const bridge = this.cardBridge;
+  /** 暂停收卡期间由卡片桥调用：把长时任务挂住 2 分钟，避免进程被系统冻住导致计时走不完 */
+  cardHoldAlive(on: boolean): void {
+    this.session.holdForCollapse(on).catch((e: BusinessError) => {
+      hilog.warn(0x0D00, TAG, 'hold for collapse failed %{public}d', e.code);
+    });
+  }
+
+  async shutdown(): Promise<void> {    const bridge = this.cardBridge;
     this.cardBridge = undefined;
     if (bridge !== undefined) {
       bridge.stop();
@@ -1822,5 +2295,9 @@ class PlayerCardHost extends MeluneCardHost {
 
   requestTogglePlay(): void {
     this.channel.cardRequestTogglePlay();
+  }
+
+  holdCardAlive(on: boolean): void {
+    this.channel.cardHoldAlive(on);
   }
 }

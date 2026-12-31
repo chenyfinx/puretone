@@ -4,7 +4,11 @@ part of 'liquid_glass.dart';
 // pixels; at one, where g1455 records its regular finish, text under dark glass
 // shows blocks. g1455 measured no divisor past _maxDivisor.
 const double _captureFrost = 2;
-const int _maxDivisor = 8;
+// OHOS: 8 (0.375 texel/dp) left the glass reading single smeared texels, so the
+// dock and the capsules now capture at a quarter of the device resolution.
+// r17 曾临时改成 1 验证「同 pane 双尺度」假设；真正的修法在 _place 里让 base 与
+// haze 同步用 hazeBlur 定尺度，故这里回到 4（省显存，玻璃也够实）。
+const int _maxDivisor = 4;
 const double _maxCaptureSide = 2048;
 // The blur of a downscaled capture read linearly, in its own pixels.
 const double _captureSoftness = 0.5;
@@ -579,7 +583,15 @@ class _LiquidGlassHostLayer extends ContainerLayer {
     final pane = entry.pane;
     final style = entry.style;
     final hazed = entry.hazed;
-    final blur = hazed ? style.hazeBlur : style.blur;
+    // 走 haze 通道的面板（haze > 0）里，base 与 haze 两次采集必须同尺度同 frost。
+    // 否则 style.blur 为 0 时 base 会按 divisor=1 抓一张全分辨率清晰底图，
+    // 与 haze 的 1/4 尺度图在同一个 pane 里混用，扣掉淡色 tint 后就叠出一块
+    // 清晰、错位的硬边矩形（内容是被放大的背景图）。故 haze 开启时 base 也按
+    // hazeBlur 采集，两张图落在同一尺度、同一 blur 档，合成时才不会错位。
+    final hazeOn = style.haze > 0;
+    final blur = hazed
+        ? style.hazeBlur
+        : (hazeOn ? style.hazeBlur : style.blur);
     final storage = entry.toHost.storage;
     final stretch = math.max(storage[0].abs(), storage[5].abs());
     final device = entry.device;
@@ -615,6 +627,7 @@ class _LiquidGlassHostLayer extends ContainerLayer {
       (longest / _maxCaptureSide).ceil(),
     );
     final scale = devicePixelRatio / divisor;
+
     final frost = captured * stretch * scale;
     final softness = divisor > 1 ? _captureSoftness : 0.0;
     final blurSigma = frost > softness
@@ -886,9 +899,13 @@ class _LiquidGlassHostLayer extends ContainerLayer {
       atlas,
       _mappingOf(
         entry,
+        // OHOS: the shader has to know what one captured texel covers, which
+        // the placement's own texelsPerDp states; devicePixelRatio alone is
+        // wrong whenever the capture is downscaled by _maxDivisor.
         dpPerPixel:
             1 /
-            (devicePixelRatio * math.max(storage[0].abs(), storage[5].abs())),
+            (entry.texelsPerDp *
+                math.max(storage[0].abs(), storage[5].abs())),
         veil: entry.veil,
       ),
       identical(entry.root, this) ? BlendMode.srcOver : BlendMode.src,
@@ -920,6 +937,7 @@ class _LiquidGlassHostLayer extends ContainerLayer {
     final storage = slot.toHost.storage;
     final place = slot.place;
     final scale = slot.texelsPerDp;
+
     final texelsPerPaneX = storage[0] * scale;
     final texelsPerPaneY = storage[5] * scale;
     final originX =

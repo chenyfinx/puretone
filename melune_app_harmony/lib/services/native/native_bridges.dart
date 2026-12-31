@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:melune_v3/models/music_models.dart';
 import 'package:melune_v3/services/audio/cross_platform_audio_engine.dart';
 import 'package:melune_v3/services/desktop/desktop_local_scanner.dart';
+import 'package:melune_v3/services/desktop/desktop_window_bridge.dart';
 import 'package:melune_v3/services/sync/dart_lan_host_server.dart';
 
 /// Strongly-typed Flutter Platform Channel client for MELUNE's Kotlin Media3/DSP/Convolver/DLNA service.
@@ -18,6 +19,28 @@ class MeluneNativePlayer {
   static const _events = EventChannel('com.xhd2005.puretone.v3/player_events');
 
   Stream<Map<String, dynamic>>? _broadcast;
+
+  /// 原生预热发现直链过期时会反向叫一声：Dart 收到就重新取址、重推 syncUpcomingTracks。
+  StreamController<String>? _upcomingStaleCtl;
+
+  Stream<String> get upcomingStale {
+    if (_upcomingStaleCtl != null) return _upcomingStaleCtl!.stream;
+    final ctl = StreamController<String>.broadcast();
+    _upcomingStaleCtl = ctl;
+    try {
+      _method.setMethodCallHandler((call) async {
+        if (call.method == 'upcomingStale') {
+          final args = call.arguments;
+          final key = args is Map ? '${args['cacheKey'] ?? ''}' : '';
+          if (!ctl.isClosed) ctl.add(key);
+        }
+        return null;
+      });
+    } catch (e) {
+      debugPrint('[MeluneNativePlayer] upcomingStale handler failed: $e');
+    }
+    return ctl.stream;
+  }
 
   Stream<Map<String, dynamic>> get events {
     if (CrossPlatformAudioEngine.isActivePlatform) {
@@ -527,6 +550,44 @@ class MeluneNativePlayer {
       ],
     });
   }
+
+  /// Syncs active queue / favorites / local catalogs to Android MediaLibraryService
+  /// so vivo OriginOS Atomic Walkman (`vivomusicmix_*`) & Android Auto browse lists stay live (Fixes #139).
+  Future<bool> syncBrowseCatalogs({
+    List<Song>? queue,
+    List<Song>? favorites,
+    List<Song>? local,
+  }) async {
+    List<Map<String, dynamic>> encode(List<Song> items, int cap) => [
+      for (var i = 0; i < items.length && i < cap; i++)
+        {
+          'id': items[i].id,
+          'hash': items[i].hash,
+          'title': items[i].title,
+          'artist': items[i].artist,
+          'album': items[i].album,
+          'coverUrl': items[i].coverUrl,
+          'durationMs': items[i].durationSec * 1000,
+          'uri': items[i].localUri ?? '',
+          'mixSongId': items[i].mixSongId ?? 0,
+          'albumId': items[i].albumId ?? '',
+          'queueIndex': i,
+        },
+    ];
+    final payload = <String, dynamic>{
+      if (queue != null) 'queue': encode(queue, 120),
+      if (favorites != null) 'favorites': encode(favorites, 200),
+      if (local != null) 'local': encode(local, 200),
+    };
+    if (payload.isEmpty) return false;
+    return (await _safeInvoke<bool>('syncBrowseCatalogs', payload)) == true;
+  }
+
+  /// Queries running foreground EchoPlaybackService state on cold reattach (Fixes #138).
+  Future<Map<String, dynamic>?> getLivePlaybackSnapshot() async {
+    final res = await _safeInvoke<Map<Object?, Object?>>('getLivePlaybackSnapshot');
+    return res != null ? Map<String, dynamic>.from(res) : null;
+  }
 }
 
 /// Strongly-typed Flutter Platform Channel client for native Android system features.
@@ -569,6 +630,12 @@ class MeluneNativeSystem {
   /// On-demand native hardware gravity vector stream (0% battery when nobody listens).
   Stream<({double gx, double gy, double gz})> get gravityStream {
     if (_gravityBroadcast != null) return _gravityBroadcast!;
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      _gravityBroadcast =
+          const Stream<({double gx, double gy, double gz})>.empty()
+              .asBroadcastStream();
+      return _gravityBroadcast!;
+    }
     try {
       _gravityBroadcast = _sensorChannel
           .receiveBroadcastStream()
@@ -592,6 +659,11 @@ class MeluneNativeSystem {
   /// Real-time audio & OTA APK download progress stream.
   Stream<Map<String, dynamic>> get downloadEvents {
     if (_downloadsBroadcast != null) return _downloadsBroadcast!;
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      _downloadsBroadcast =
+          const Stream<Map<String, dynamic>>.empty().asBroadcastStream();
+      return _downloadsBroadcast!;
+    }
     try {
       _downloadsBroadcast = _downloadsChannel
           .receiveBroadcastStream()
@@ -673,6 +745,10 @@ class MeluneNativeSystem {
   }
 
   Future<({bool cancelled, String treeUri, String label})> pickLocalAudioFolder() async {
+    if (DesktopWindowBridge.instance.isWindowsDesktop) {
+      final res = await DesktopWindowBridge.instance.pickFolder();
+      return (cancelled: res.cancelled, treeUri: res.path, label: res.label);
+    }
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>('pickLocalAudioFolder');
       return (
@@ -767,6 +843,9 @@ class MeluneNativeSystem {
   Future<({bool cancelled, String name, String text, String error})> pickFileText({
     List<String>? extensions,
   }) async {
+    if (!kIsWeb && Platform.isWindows) {
+      return DesktopWindowBridge.instance.pickFileText(extensions: extensions);
+    }
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
         'pickFileText',
@@ -999,6 +1078,9 @@ class MeluneNativeSystem {
   }
 
   Future<bool> openExternalUrl(String url) async {
+    if (DesktopWindowBridge.instance.isWindowsDesktop) {
+      return DesktopWindowBridge.instance.openExternalUrl(url);
+    }
     try {
       final ok = await _channel.invokeMethod<bool>('openExternalUrl', {'url': url});
       return ok == true;
@@ -1344,6 +1426,13 @@ class MeluneNativeSystem {
     }
   }
 
+  Future<Map<String, dynamic>> lanHostSetPreferredIp(String ip) async {
+    if (_useDartLanServer) {
+      return DartLanHostServer.instance.setPreferredHostIp(ip);
+    }
+    return lanHostStatus();
+  }
+
   Future<Map<String, dynamic>> lanHostDisconnectClient(String deviceId) async {
     if (_useDartLanServer) {
       return DartLanHostServer.instance.disconnectClient(deviceId);
@@ -1410,5 +1499,29 @@ class MeluneNativeSystem {
     } catch (_) {
       return const [];
     }
+  }
+
+  /// Moves Android task to background without destroying MainActivity/FlutterEngine (Fixes #138).
+  Future<bool> moveTaskToBack() async {
+    try {
+      return (await _channel.invokeMethod<bool>('moveTaskToBack')) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads Android `content://` or embedded local audio cover bytes on demand (Fixes #137 & #139).
+  Future<Uint8List?> readLocalCoverBytes(String uri, {String? audioUri}) async {
+    try {
+      final bytes = await _channel.invokeMethod<Uint8List>(
+        'readLocalCoverBytes',
+        {
+          'uri': uri,
+          if (audioUri != null && audioUri.isNotEmpty) 'contentUri': audioUri,
+        },
+      );
+      if (bytes != null && bytes.isNotEmpty) return bytes;
+    } catch (_) {}
+    return null;
   }
 }

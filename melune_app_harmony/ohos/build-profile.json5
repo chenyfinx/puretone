@@ -1,11 +1,24 @@
 {
   "app": {
-    // 签名配置按本机证书自行填写，仓库里不保存任何证书 / 密码。
-    // DevEco Studio：File → Project Structure → Signing Configs → 勾选 Automatically generate signature。
-    "signingConfigs": [],
+    "signingConfigs": [
+    {
+      "name": "default",
+      "type": "HarmonyOS",
+      "material": {
+        "certpath": "C:\\Users\\nx572\\.ohos\\config\\default_ohos_dXsuQdYJ9h0ediGxVr4LKBI1bNH_GD_t74U2iItlJPE=.cer",
+        "keyAlias": "debugKey",
+        "keyPassword": "0000001BB45780BB2E119110CEA2C65E4EC6A19046AAABCCA97D4A7819695956558F115C6E903750F6349A",
+        "profile": "C:\\Users\\nx572\\.ohos\\config\\default_ohos_dXsuQdYJ9h0ediGxVr4LKBI1bNH_GD_t74U2iItlJPE=.p7b",
+        "signAlg": "SHA256withECDSA",
+        "storeFile": "C:\\Users\\nx572\\.ohos\\config\\default_ohos_dXsuQdYJ9h0ediGxVr4LKBI1bNH_GD_t74U2iItlJPE=.p12",
+        "storePassword": "0000001B30132384206BC157A4B4645FB475DF777F077BEF60D3911EF09A5C2A481AC4D10B3F0EF5730904"
+      }
+    }
+  ],
     "products": [
       {
         "name": "default",
+        "signingConfig": "default",
         "compatibleSdkVersion": "5.0.5(17)",
         "targetSdkVersion": "5.0.5(17)",
         "runtimeOS": "HarmonyOS",

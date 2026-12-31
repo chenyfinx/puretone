@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:melune_v3/config/edition_config.dart';
 import 'package:melune_v3/models/music_models.dart';
 import 'package:melune_v3/services/lx/lx_source_manager.dart';
+import 'package:melune_v3/services/i18n/melune_i18n.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/storage/melune_cover_store.dart';
 import 'package:melune_v3/services/storage/melune_image_cache.dart';
@@ -23,7 +24,7 @@ import 'package:melune_v3/ui/sheets/melune_connect_sheet.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const _kAppVersionDisplay = '3.0.0-beta.7';
+const _kAppVersionDisplay = '3.0.0-beta.8';
 const _kQqChatGroup = '1136216873';
 const _kQqNoticeGroup = '1140527028';
 const _kGithubRepoUrl = 'https://github.com/HaydenXue/puretone';
@@ -417,7 +418,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
       'AudioEngine: transition=${app.transitionMode}(${app.transitionDurationMs}ms) | fadeIn=${app.playbackFadeInEnabled} | gain=+${app.outputGainDb}dB | usbDac=${app.exclusiveAudioMode}',
       'SourcePriority: ${app.audioSourcePriority.join(' > ')}',
       'Lyrics: mode=${app.lyricRenderMode} | blur=${app.lyricBlurEnabled} | mini=${app.miniPlayerShowLyrics} | lock=${app.showLockScreenLyrics} | bt=${app.bluetoothCarLyrics} | desktop=${app.desktopLyricsEnabled}',
-      'Cache: ${_fmtBytes(_cacheUsedBytes)} / ${app.audioCacheMaxMb == 0 ? '无限' : '${app.audioCacheMaxMb}MB'} | Snapshot: ${_fmtBytes(_snapshotBytes)}',
+      'Cache: ${_fmtBytes(_cacheUsedBytes)} / ${app.audioCacheMaxMb < 0 ? '不缓存' : (app.audioCacheMaxMb == 0 ? '无限' : '${app.audioCacheMaxMb}MB')} | Snapshot: ${_fmtBytes(_snapshotBytes)}',
       'KeepAlive: notif=$_permNotif | battery=$_permBattery | overlay=$_permOverlay',
       'Plugins: ${enabledPlugins.length}/${hub.installed.length} enabled | safeMode=${hub.safeMode} | [${enabledPlugins.join(', ')}]',
     ];
@@ -494,7 +495,13 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
           activeIndex: _activeCat,
           hiddenThumb: _query.isNotEmpty,
           hasUpdateDot: _otaHasUpdate,
-          labels: [for (final c in _categories) c.label],
+          labels: [
+            context.tr('settings.catAppearance', '外观'),
+            context.tr('settings.catAudio', '音频'),
+            context.tr('settings.catLyrics', '歌词'),
+            context.tr('settings.catSystem', '系统'),
+            context.tr('settings.catAbout', '关于'),
+          ],
           onSelected: (idx) {
             MeluneNativeSystem.instance.haptic('selection');
             setState(() {
@@ -555,7 +562,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
               Row(
                 children: [
                   Text(
-                    '外观模式',
+                    context.tr('settings.themeTitle', '外观模式'),
                     style: TextStyle(
                       fontSize: 14.5,
                       fontWeight: FontWeight.w700,
@@ -565,9 +572,9 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   const Spacer(),
                   Text(
                     switch (app.themeMode) {
-                      ThemeMode.system => '跟随系统',
-                      ThemeMode.light => '浅色',
-                      ThemeMode.dark => '深色',
+                      ThemeMode.system => context.tr('settings.themeSystem', '跟随系统'),
+                      ThemeMode.light => context.tr('settings.themeLight', '浅色'),
+                      ThemeMode.dark => context.tr('settings.themeDark', '深色'),
                     },
                     style: TextStyle(
                       fontSize: 12,
@@ -582,7 +589,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   Expanded(
                     child: _MiniScreenThemeTile(
                       mode: ThemeMode.system,
-                      label: '跟随系统',
+                      label: context.tr('settings.themeSystem', '跟随系统'),
                       selected: app.themeMode == ThemeMode.system,
                       onTap: () => app.setThemeMode(ThemeMode.system),
                     ),
@@ -591,7 +598,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   Expanded(
                     child: _MiniScreenThemeTile(
                       mode: ThemeMode.light,
-                      label: '浅色',
+                      label: context.tr('settings.themeLight', '浅色'),
                       selected: app.themeMode == ThemeMode.light,
                       onTap: () => app.setThemeMode(ThemeMode.light),
                     ),
@@ -600,7 +607,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   Expanded(
                     child: _MiniScreenThemeTile(
                       mode: ThemeMode.dark,
-                      label: '深色',
+                      label: context.tr('settings.themeDark', '深色'),
                       selected: app.themeMode == ThemeMode.dark,
                       onTap: () => app.setThemeMode(ThemeMode.dark),
                     ),
@@ -619,7 +626,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '主题强调色',
+                context.tr('settings.accentTitle', '主题强调色'),
                 style: TextStyle(
                   fontSize: 14.5,
                   fontWeight: FontWeight.w700,
@@ -684,6 +691,15 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
           onChanged: (reduceTransparency) => app.setGlassPreset(
             reduceTransparency ? GlassPreset.off : GlassPreset.crystal,
           ),
+        ),
+        const AppleHairline(indent: 14),
+
+        // Desktop / Workspace Dynamic Album Prism Ambient Wash Toggle
+        _SwitchRow(
+          title: '工作区专辑动态氛围染色',
+          subtitle: '主画布、右栏歌词与底栏随当前播放专辑色柔光呼吸（零模糊开销）',
+          value: app.desktopAmbientTint,
+          onChanged: app.setDesktopAmbientTint,
         ),
         const AppleHairline(indent: 14),
 
@@ -1206,11 +1222,39 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
               onChanged: (_) => app.toggleRomanization(),
             ),
             const AppleHairline(indent: 14),
-            _SwitchRow(
-              title: '歌词渐进景深虚化',
-              subtitle: '非当前行歌词随距离柔和虚化，滑动查阅自动恢复清晰',
-              value: app.lyricBlurEnabled,
-              onChanged: app.setLyricBlurEnabled,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '歌词光学景深虚化',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                      color: ApplePalette.label(context),
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '采用防马赛克光学曲线，杜绝高倍模糊文字块状感；滑动查阅自动恢复锐利',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: ApplePalette.secondaryLabel(context),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  AppleGlassSegmentBar<String>(
+                    value: app.lyricBlurStrength,
+                    onChanged: app.setLyricBlurStrength,
+                    segments: const [
+                      ('off', '关闭(锐利)'),
+                      ('gentle', '轻柔光学'),
+                      ('cinema', '电影景深'),
+                    ],
+                  ),
+                ],
+              ),
             ),
             const AppleHairline(indent: 14),
             _SwitchRow(
@@ -1382,8 +1426,8 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
             ),
             const AppleHairline(indent: 14),
             _SwitchRow(
-              title: '播放页自动横屏工作台（Auto-Landscape）',
-              subtitle: '横握手机时自动切换为双栏横屏舞台视图',
+              title: '播放页自动横屏',
+              subtitle: '横握手机时自动切换为双栏横屏舞台（无需开启系统自动旋转）',
               value: app.autoLandscapeNowPlaying,
               onChanged: app.setAutoLandscapeNowPlaying,
             ),
@@ -1422,15 +1466,17 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
 
   // ==================== CATEGORY 3: 系统 ====================
   Widget _buildSystemCategory(BuildContext context, MeluneAppState app) {
-    final cacheLimitLabel = app.audioCacheMaxMb <= 0
-        ? '无限'
-        : (app.audioCacheMaxMb >= 1024
-            ? '${app.audioCacheMaxMb ~/ 1024} GB'
-            : '${app.audioCacheMaxMb} MB');
+    final cacheLimitLabel = app.audioCacheMaxMb < 0
+        ? '不缓存（纯在线流式）'
+        : (app.audioCacheMaxMb == 0
+            ? '无限'
+            : (app.audioCacheMaxMb >= 1024
+                ? '${app.audioCacheMaxMb ~/ 1024} GB'
+                : '${app.audioCacheMaxMb} MB'));
     final cacheRatio = (app.audioCacheMaxMb > 0 && _cacheMaxBytes > 0)
         ? (_cacheUsedBytes / _cacheMaxBytes).clamp(0.0, 1.0)
         : 0.0;
-    const cacheStops = <int>[500, 1024, 2048, 4096, 0];
+    const cacheStops = <int>[-1, 500, 1024, 2048, 4096, 0];
     final activeCacheStop = cacheStops.contains(app.audioCacheMaxMb) ? app.audioCacheMaxMb : 2048;
 
     return Column(
@@ -1570,8 +1616,12 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                     onChanged: (mb) async {
                       await app.setAudioCacheMaxMb(mb);
                       await _refreshSystemStats();
+                      if (mb < 0) {
+                        app.showToast('已切换为不缓存听歌（纯在线流式，不写入磁盘音频缓存）');
+                      }
                     },
                     segments: const [
+                      (-1, '不缓存'),
                       (500, '500M'),
                       (1024, '1G'),
                       (2048, '2G'),
@@ -1658,19 +1708,27 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                     const SizedBox(height: 14),
                   ],
                   Text(
-                    '界面语言',
+                    context.tr('settings.languageTitle', '界面语言'),
                     style: TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
                       color: ApplePalette.label(context),
                     ),
                   ),
+                  const SizedBox(height: 2),
+                  Text(
+                    context.tr('settings.languageSub', '选择软件界面显示语言（立即生效，无需重启）'),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: ApplePalette.secondaryLabel(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   AppleGlassSegmentBar<String>(
                     value: app.appLanguage,
                     onChanged: app.setAppLanguage,
-                    segments: const [
-                      ('system', '跟随系统'),
+                    segments: [
+                      ('system', context.tr('settings.langSystem', '跟随系统')),
                       ('zh-CN', '简体中文'),
                       ('zh-TW', '繁體中文'),
                       ('en', 'English'),
@@ -2214,7 +2272,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                         ),
                         const SizedBox(height: 3.5),
                         Text(
-                          '音乐终会停止，余音却可以绵延。',
+                          context.tr('app.slogan', '音乐终会停止，余音却可以绵延。'),
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -2394,13 +2452,13 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
               ),
               const SizedBox(height: 10),
 
-              // 3 Clean Translucent Glass Action Buttons (Star / Website / Plugin Repo)
+              // 3 Clean Translucent Glass Action Buttons (Star / Website / Plugin Repo — zero clipping!)
               Row(
                 children: [
                   Expanded(
                     child: AppleGlassPillButton(
                       icon: CupertinoIcons.star_fill,
-                      label: 'GitHub Star',
+                      label: context.tr('settings.githubStar', 'Star 开源'),
                       accentFill: true,
                       height: 36,
                       horizontalPadding: 8,
@@ -2415,7 +2473,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   Expanded(
                     child: AppleGlassPillButton(
                       icon: CupertinoIcons.globe,
-                      label: '官方网站',
+                      label: context.tr('settings.website', '官方网站'),
                       height: 36,
                       horizontalPadding: 8,
                       fontSize: 12,
@@ -2426,7 +2484,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   Expanded(
                     child: AppleGlassPillButton(
                       icon: CupertinoIcons.sparkles,
-                      label: '插件源',
+                      label: context.tr('settings.pluginRepo', '插件源'),
                       height: 36,
                       horizontalPadding: 8,
                       fontSize: 12,
@@ -2440,7 +2498,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
         ),
         const SizedBox(height: 12),
 
-        // 2. Contributors, Compliance & Diagnostics Grouped List
+        // 2. Open Source Community, Compliance & Diagnostics Grouped List (no specific personal IDs!)
         _SettingsCard(
           children: [
             Padding(
@@ -2449,7 +2507,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '开源共建与特别致谢 · Contributors',
+                    context.tr('settings.aboutContributorsTitle', '开源共建 · Open Source'),
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w800,
@@ -2458,7 +2516,10 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    '特别致谢：@heyiWF（安卓原生 DLNA/UPnP 投屏）、@kestrenuke（多语言翻译）· 欢迎提交 PR 共建弥音生态',
+                    context.tr(
+                      'settings.aboutContributorsBody',
+                      '感谢每一位提交 Issue、反馈建议与贡献代码的社区成员，欢迎共同建设纯净优雅的弥音开源生态。',
+                    ),
                     style: TextStyle(
                       fontSize: 11.5,
                       height: 1.42,

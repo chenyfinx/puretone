@@ -28,12 +28,58 @@ import 'package:melune_v3/services/storage/melune_debug_log.dart';
 class MeluneAppState extends ChangeNotifier {
   MeluneAppState() {
     _listenNativePlayerEvents();
+    _listenUpcomingStale();
     _wirePluginHostCallbacks();
     // 封面兜底补齐是异步的（要联网搜），搜回来要能把封面灌回曲目本身，
     // 这样海报卡、歌单卡、最近播放卡这些直接读 song.coverUrl 的地方也能跟着变。
     MeluneCoverStore.instance.addListener(_onCoverStoreChanged);
-    unawaited(_startupCoverProbe());
+    // flutter_test 里测试直接 new MeluneAppState() 且不 dispose，挂 6s 自检定时器
+    // 会让 widget 测试报 "A Timer is still pending"，所以测试环境不挂。
+    if (!_isFlutterTestEnv) _startupCoverProbe();
   }
+
+  /// 原生预热撞到过期直链时会反向叫我们重新取址（见 MelunePlayerChannel.askUpcomingRefresh）。
+  StreamSubscription<String>? _upcomingStaleSub;
+  int _lastUpcomingStaleAtMs = 0;
+
+  /// 直链有 TTL：暂停十几分钟后，预热拿的是死链，下不下来就只能干等现场烘。
+  /// 收到原生求助就重取一次址并重推 upcoming —— 原生那边会重新排预热。
+  void _listenUpcomingStale() {
+    if (_isFlutterTestEnv) return;
+    _upcomingStaleSub ??= MeluneNativePlayer.instance.upcomingStale.listen((key) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - _lastUpcomingStaleAtMs < 4000) return;
+      _lastUpcomingStaleAtMs = now;
+      unawaited(_refreshUpcomingAfterStale());
+    });
+  }
+
+  /// 重取址两次（间隔 4s）：过期多半是一次性的，第一次失败常常只是网络正在切换。
+  Future<void> _refreshUpcomingAfterStale() async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      _dropStaleResolvedUrls();
+      final ok = await _prefetchUpcomingTracks(_trackSeq);
+      if (ok) return;
+      await Future<void>.delayed(const Duration(seconds: 4));
+    }
+  }
+
+  /// 队列里带着「一次性直链」的曲目（插件直链/榜单直链）也一起降级：
+  /// 否则重新取址会原样返回那条死链，预热永远失败。
+  void _dropStaleResolvedUrls() {
+    var changed = false;
+    for (var i = 0; i < queue.length; i++) {
+      final s = queue[i];
+      final u = s.resolvedUrl;
+      if (u == null || u.isEmpty || s.isLocal || !u.startsWith('http')) continue;
+      queue[i] = s.copyWith(resolvedUrl: '', streamHeaders: null);
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
+  static bool get _isFlutterTestEnv =>
+      Platform.environment['FLUTTER_TEST'] == 'true';
 
   /// 启动后自检一次图片链路：只读提示，不改任何数据。
   /// 封面全站不显示时，这行 toast 会直接告诉用户（也告诉我）是「域名不通」
@@ -63,18 +109,29 @@ class MeluneAppState extends ChangeNotifier {
     );
   }
 
-  Future<void> _startupCoverProbe() async {
-    await Future<void>.delayed(const Duration(seconds: 6));
-    auditCoverState('6s');
-    try {
-      final report = await MeluneImageCache.instance.probeReport();
-      meluneImageLog('[MELUNE v3] cover probe: $report');
-      if (report.contains('失败')) {
-        showToast('封面自检：$report');
-      }
-    } catch (_) {}
-    await Future<void>.delayed(const Duration(seconds: 6));
-    auditCoverState('12s');
+  Timer? _startupProbeTimer;
+  Timer? _startupProbeTimer2;
+
+  /// 启动自检用可取消的 Timer（不是 Future.delayed），dispose 时要能收干净，
+  /// 否则 widget 测试会报 "A Timer is still pending"。
+  void _startupCoverProbe() {
+    _startupProbeTimer?.cancel();
+    _startupProbeTimer = Timer(const Duration(seconds: 6), () {
+      auditCoverState('6s');
+      unawaited(() async {
+        try {
+          final report = await MeluneImageCache.instance.probeReport();
+          meluneImageLog('[MELUNE v3] cover probe: $report');
+          if (report.contains('失败')) {
+            showToast('封面自检：$report');
+          }
+        } catch (_) {}
+      }());
+      _startupProbeTimer2?.cancel();
+      _startupProbeTimer2 = Timer(const Duration(seconds: 6), () {
+        auditCoverState('12s');
+      });
+    });
   }
 
   bool _coverHydrating = false;
@@ -192,6 +249,9 @@ class MeluneAppState extends ChangeNotifier {
   bool gravity3dParallax = true;
   KeepScreenOnMode keepScreenOnMode = KeepScreenOnMode.lyrics;
   bool lyricBlurEnabled = true;
+  String lyricBlurStrength = 'gentle'; // 'off' | 'gentle' | 'cinema'
+  bool desktopAmbientTint = true;
+  String landscapeStageStyle = 'split'; // 'split' | 'vinyl' | 'coverFlow' | 'standbyClock' | 'galleryWall'
   String lyricRenderMode = 'karaoke'; // 'karaoke' | 'line'
   String lyricSourcePref = 'auto'; // 'auto' | 'kugou' | 'plugin' | 'netease' | 'qq' | 'lrclib'
   String lyricFontFamily = 'system'; // 'system' | 'pingfang' | 'sourcehan' | 'lxgw'
@@ -201,10 +261,17 @@ class MeluneAppState extends ChangeNotifier {
   bool lyricSeekMode = true;
   bool miniPlayerShowLyrics = true;
   bool showLockScreenLyrics = true;
-  bool liveLyricPreferTitle = false;
+  bool liveLyricPreferTitle = true;
   bool bluetoothCarLyrics = true;
   bool autoLandscapeNowPlaying = true;
-  int audioCacheMaxMb = 2048; // 500 | 1024 | 2048 | 4096 | 0
+  int audioCacheMaxMb = 2048; // -1 (no-cache) | 500 | 1024 | 2048 | 4096 | 0 (unlimited)
+  List<String> homeShortcutOrder = const [
+    'builtin:connect',
+    'builtin:audio_fx',
+    'builtin:lyric_workshop',
+    'builtin:replay',
+  ];
+  Set<String> hiddenHomeShortcuts = <String>{};
   String updateChannel = 'beta'; // 'stable' | 'beta'
   String updateMirrorMode = 'auto'; // 'auto' | 'direct'
   bool autoCheckUpdate = true;
@@ -255,6 +322,7 @@ class MeluneAppState extends ChangeNotifier {
   String desktopLyricsColor = 'dynamic'; // 'dynamic' | 'white' | 'gold' | 'cyan'
 
   // ==================== MULTI-ACCOUNT ====================
+  bool authHydrated = false;
   List<AccountProfile> accounts = [];
   AccountProfile? account;
   bool get isLoggedIn => account?.isLoggedIn == true;
@@ -275,6 +343,8 @@ class MeluneAppState extends ChangeNotifier {
   // ==================== LIBRARY & DISCOVERY ====================
   List<Song> dailySongs = const [];
   Set<String> dailyDislikedKeys = <String>{};
+  int _dailyBatchIndex = 0;
+  final Set<String> _dailySeenKeys = <String>{};
   List<Song> followNewSongs = const [];
   List<FmStationItem> fmStations = const [];
   List<RankChartSummary> rankCharts = const [];
@@ -309,7 +379,7 @@ class MeluneAppState extends ChangeNotifier {
   final ValueNotifier<int> openNowPlayingTick = ValueNotifier<int>(0);
 
   // ==================== SWR PLAYLIST TRACK CACHE (0ms Instant Open!) ====================
-  final Map<String, ({List<Song> songs, int total, int fetchedAtMs})> _playlistTrackCache = {};
+  final Map<String, ({List<Song> songs, int total, int totalVer, int fetchedAtMs})> _playlistTrackCache = {};
   static const String favoriteCacheKey = '__melune_favorites__';
 
   // ==================== OFFICIAL BLACKLIST & MASTER COVER & DOWNLOADS ====================
@@ -409,20 +479,93 @@ class MeluneAppState extends ChangeNotifier {
   List<Song> getCachedPlaylistTracks(String cacheKey) =>
       _playlistTrackCache[cacheKey]?.songs ?? const [];
 
+  Future<List<Song>> loadPlaylistSongsCached(
+    PlaylistSummary pl, {
+    bool forceRefresh = false,
+  }) async {
+    final key = pl.isFavorite
+        ? favoriteCacheKey
+        : (pl.globalCollectionId.isNotEmpty
+            ? 'pl_${pl.globalCollectionId}_${pl.listId ?? 0}'
+            : pl.id);
+    if (!forceRefresh &&
+        isPlaylistCacheFresh(
+          key,
+          expectedCount: pl.songCount,
+          expectedTotalVer: pl.totalVer,
+        )) {
+      final cached = getCachedPlaylistTracks(key);
+      if (cached.isNotEmpty) return cached;
+    }
+    // Also check legacy raw-globalCollectionId cache key
+    if (!pl.isFavorite &&
+        pl.globalCollectionId.isNotEmpty &&
+        !forceRefresh &&
+        isPlaylistCacheFresh(
+          pl.globalCollectionId,
+          expectedCount: pl.songCount,
+          expectedTotalVer: pl.totalVer,
+        )) {
+      final legacy = getCachedPlaylistTracks(pl.globalCollectionId);
+      if (legacy.isNotEmpty) return legacy;
+    }
+    if (pl.globalCollectionId.isEmpty && pl.listId == null) {
+      return getCachedPlaylistTracks(key);
+    }
+    final res = await KugouApi.instance.fetchAllPlaylistTracks(
+      globalCollectionId: pl.globalCollectionId,
+      listId: pl.listId,
+      isOwner: !pl.isCollected,
+      expectedCount: pl.songCount,
+    );
+    if (res.songs.isNotEmpty) {
+      final reportedTotal = math.max(res.total, pl.songCount);
+      if (pl.isFavorite) {
+        syncFavoritesFromFullList(
+          res.songs,
+          total: reportedTotal,
+          totalVer: pl.totalVer,
+        );
+      } else {
+        cachePlaylistTracks(
+          key,
+          res.songs,
+          total: reportedTotal,
+          totalVer: pl.totalVer,
+        );
+      }
+      return res.songs;
+    }
+    return getCachedPlaylistTracks(key);
+  }
+
   int getCachedPlaylistTotal(String cacheKey) =>
       _playlistTrackCache[cacheKey]?.total ?? 0;
 
+  /// Snapshot-version & reported-total cache validator matching v2.9.1 `shouldSyncPlaylistSnapshot`:
+  /// - Never expires after 5 minutes (persists across launches for 0ms instant open!).
+  /// - Never enters an infinite re-fetch loop when KuGou filters out grey/empty-hash tracks
+  ///   (`songs.length < expectedCount`), because `entry.total` records the cloud `expectedCount`!
+  /// - Re-syncs ONLY when cloud `totalVer` or `expectedCount` actually changed, or on explicit refresh.
   bool isPlaylistCacheFresh(
     String cacheKey, {
-    Duration ttl = const Duration(minutes: 5),
+    Duration ttl = const Duration(days: 30),
     int expectedCount = 0,
+    int expectedTotalVer = 0,
   }) {
     final entry = _playlistTrackCache[cacheKey];
     if (entry == null || entry.songs.isEmpty) return false;
-    // Invalidate truncated cache from prior builds so full 1,500+ playlists sync completely
-    if (expectedCount > 0 && entry.songs.length + 5 < expectedCount) {
+    if (expectedTotalVer > 0 && entry.totalVer > 0 && entry.totalVer != expectedTotalVer) {
       return false;
     }
+    if (expectedCount > 0) {
+      if (entry.total > 0) {
+        if (entry.total != expectedCount) return false;
+      } else if (entry.songs.length + 25 < expectedCount) {
+        return false;
+      }
+    }
+    if (entry.fetchedAtMs <= 0) return true;
     return (DateTime.now().millisecondsSinceEpoch - entry.fetchedAtMs) <
         ttl.inMilliseconds;
   }
@@ -431,12 +574,14 @@ class MeluneAppState extends ChangeNotifier {
     String cacheKey,
     List<Song> songs, {
     int? total,
+    int totalVer = 0,
     bool persist = true,
   }) {
     if (cacheKey.isEmpty) return;
     _playlistTrackCache[cacheKey] = (
       songs: List<Song>.from(songs),
       total: total ?? songs.length,
+      totalVer: totalVer,
       fetchedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     if (persist) {
@@ -451,23 +596,25 @@ class MeluneAppState extends ChangeNotifier {
       await AtomicFileStore.instance.writeJsonAtomic('cache/favorites.json', {
         'ts': entry.fetchedAtMs,
         'total': entry.total,
-        'songs': entry.songs.take(3000).map((s) => s.toJson()).toList(),
+        'totalVer': entry.totalVer,
+        'songs': entry.songs.take(5000).map((s) => s.toJson()).toList(),
       });
       return;
     }
-    // Persist up to 6 most recently visited cloud playlists (up to 300 songs each)
+    // Persist up to 8 most recently visited cloud playlists (up to 600 songs each)
     final keys = _playlistTrackCache.keys
         .where((k) => k != favoriteCacheKey)
         .toList()
       ..sort((a, b) => (_playlistTrackCache[b]?.fetchedAtMs ?? 0)
           .compareTo(_playlistTrackCache[a]?.fetchedAtMs ?? 0));
     final slim = <String, dynamic>{};
-    for (final k in keys.take(6)) {
+    for (final k in keys.take(8)) {
       final e = _playlistTrackCache[k]!;
       slim[k] = {
         'ts': e.fetchedAtMs,
         'total': e.total,
-        'songs': e.songs.take(300).map((s) => s.toJson()).toList(),
+        'totalVer': e.totalVer,
+        'songs': e.songs.take(600).map((s) => s.toJson()).toList(),
       };
     }
     await AtomicFileStore.instance.writeJsonAtomic('cache/playlists.json', slim);
@@ -482,19 +629,32 @@ class MeluneAppState extends ChangeNotifier {
       if ((song.mixSongId ?? 0) > 0 && s.mixSongId == song.mixSongId) return false;
       return s.id != song.id;
     }).toList();
-    final nextSongs = add ? [song, ...filtered] : filtered;
+    var maxFileId = 0;
+    for (final s in filtered) {
+      if ((s.fileId ?? 0) > maxFileId) maxFileId = s.fileId!;
+    }
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final stamped = song.copyWith(
+      addedAt: (song.addedAt ?? 0) > 0 ? song.addedAt : nowSec,
+      fileId: (song.fileId ?? 0) > 0 ? song.fileId : (maxFileId + 1),
+    );
+    // Raw cache follows KuGou's chronological oldest->newest order so `sortPlaylistSongs(..., newest)`
+    // ALWAYS places the newest liked song at index 0 (#1)!
+    final nextSongs = add ? [...filtered, stamped] : filtered;
     final nextTotal = math.max(nextSongs.length, existing.total + (add ? 1 : -1));
     _playlistTrackCache[favoriteCacheKey] = (
       songs: nextSongs,
       total: nextTotal,
+      totalVer: existing.totalVer,
       fetchedAtMs: existing.fetchedAtMs,
     );
     // Keep favorite playlist summary count & newest cover in sync immediately (Fixes #58)
     final favIdx = userPlaylists.indexWhere((p) => p.isFavorite);
     if (favIdx >= 0) {
       final fp = userPlaylists[favIdx];
-      final newestCover = nextSongs.isNotEmpty && nextSongs.first.hdCoverUrl.isNotEmpty
-          ? nextSongs.first.hdCoverUrl
+      final newestList = KugouApi.sortPlaylistSongs(nextSongs, PlaylistSortMode.newest);
+      final newestCover = newestList.isNotEmpty && newestList.first.hdCoverUrl.isNotEmpty
+          ? newestList.first.hdCoverUrl
           : fp.coverUrl;
       final updated = List<PlaylistSummary>.from(userPlaylists);
       updated[favIdx] = PlaylistSummary(
@@ -509,6 +669,8 @@ class MeluneAppState extends ChangeNotifier {
         isCollected: fp.isCollected,
         isFavorite: fp.isFavorite,
         isPrivate: fp.isPrivate,
+        createGid: fp.createGid,
+        totalVer: fp.totalVer,
       );
       userPlaylists = updated;
     }
@@ -618,13 +780,20 @@ class MeluneAppState extends ChangeNotifier {
 
   void setAmllLyricPurify(bool enabled) {
     amllLyricPurify = enabled;
+    hideCreditsLines = enabled;
     if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
-    _savePref((p) => p.setBool('v3.amllLyricPurify', enabled));
+    _savePref((p) async {
+      await p.setBool('v3.amllLyricPurify', enabled);
+      await p.setBool('v3.hideCredits', enabled);
+    });
     notifyListeners();
+    reloadCurrentLyrics();
+  }
+
+  void reloadCurrentLyrics() {
     final cur = currentSong;
-    if (cur != null) {
-      unawaited(_loadLyricsFor(cur, _trackSeq));
-    }
+    if (cur == null) return;
+    unawaited(_loadLyricsFor(cur, _trackSeq));
   }
 
   void setAutoMasterCover(bool enabled) {
@@ -846,6 +1015,16 @@ class MeluneAppState extends ChangeNotifier {
       }
     };
     pluginHub.onArtworkOverrideRequested = setArtworkOverride;
+    pluginHub.onReloadLyricsRequested = reloadCurrentLyrics;
+    pluginHub.onSetEqBands = (bands, presetId) async {
+      applyCustomEqBands(bands, presetId: presetId);
+      return {'ok': true, 'presetId': eqPresetId, 'bands': eqBands};
+    };
+    pluginHub.getEqState = () => {'presetId': eqPresetId, 'bands': eqBands};
+    pluginHub.onResetEq = () async {
+      applyCustomEqBands(List<double>.filled(10, 0.0), presetId: 'flat');
+      return {'ok': true, 'presetId': eqPresetId, 'bands': eqBands};
+    };
     pluginHub.showToast = showToast;
     pluginHub.addListener(notifyListeners);
   }
@@ -862,6 +1041,9 @@ class MeluneAppState extends ChangeNotifier {
 
   Future<void> initialize() async {
     await _loadPersisted();
+    // Cold-reattach recovery (#138): if foreground EchoPlaybackService is still actively playing,
+    // immediately adopt live playback state so MiniPlayer & progress stay in sync.
+    unawaited(_syncLiveServiceSnapshotOnReattach());
     unawaited(MeluneNativeSystem.instance.setScreenOrientation(screenOrientationLock));
     final hasCustomEq = eqBands.any((v) => v.abs() > 0.05);
     // 只在用户真的选过均衡参数时把上次的设置推给内核，默认「平直」不打扰原声
@@ -897,6 +1079,7 @@ class MeluneAppState extends ChangeNotifier {
       notifyListeners();
     }));
     unawaited(MeluneNativePlayer.instance.setOutputGainDb(outputGainDb));
+    unawaited(MeluneNativePlayer.instance.setAudioCacheMaxMb(audioCacheMaxMb));
     unawaited(MeluneNativePlayer.instance.setIgnoreBriefAudioFocusLoss(ignoreBriefFocusLoss));
     if (exclusiveAudioMode) {
       unawaited(MeluneNativePlayer.instance.setExclusiveAudioMode(true).then((s) {
@@ -913,18 +1096,13 @@ class MeluneAppState extends ChangeNotifier {
       notifyListeners();
     }));
     unawaited(pluginHub.initialize());
-    // 洛雪（.js）音源：冷启动唤醒沙箱，给已导入的源做一次 inited 握手
+    // 洛雪（.js）音源：冷启动唤醒沙箱，给已导入的源做一次 inited 握手。
+    // 内置源照常注册（它就是「酷我直连」那条可用的源），但不再打 [SELFTEST] 日志、
+    // 也不再跑冷启取址自检（那一步会真发网络请求 + Range 探活 + 抓歌词，只属于开发期）。
     unawaited(LxSourceManager.instance.initAll().then((_) async {
       for (final asset in kLxBundledDevSources) {
-        final r = await LxSourceManager.instance.importBundledDevSource(asset);
-        await LxJsEngine.instance.logVia('[SELFTEST] import $asset => ${r.ok} ${r.message}');
+        await LxSourceManager.instance.importBundledDevSource(asset);
       }
-    }));
-    // 取址自检要等首页数据回来（要有带真实 hash 的歌才有意义）
-    unawaited(refreshHomeData().then((_) {
-      unawaited(_lxResolveSelfTest());
-    }).catchError((Object e) {
-      debugPrint('[LX] home data for selftest failed: $e');
     }));
     // 冷启动就把本地库拉回来（原生侧会复用上次选的目录 + 沙箱 Music 目录）
     unawaited(_restoreLocalSongs());
@@ -1006,6 +1184,24 @@ class MeluneAppState extends ChangeNotifier {
       gravity3dParallax = prefs.getBool('v3.gravity3d') ?? true;
       keepScreenOnMode = KeepScreenOnMode.fromId(prefs.getString('v3.keepScreenOn'));
       lyricBlurEnabled = prefs.getBool('v3.lyricBlur') ?? true;
+      final rawBlurStrength = prefs.getString('v3.lyricBlurStrength');
+      if (rawBlurStrength == 'off' || rawBlurStrength == 'gentle' || rawBlurStrength == 'cinema') {
+        lyricBlurStrength = rawBlurStrength!;
+        lyricBlurEnabled = lyricBlurStrength != 'off';
+      } else {
+        lyricBlurStrength = lyricBlurEnabled ? 'gentle' : 'off';
+      }
+      desktopAmbientTint = prefs.getBool('v3.desktopAmbientTint') ?? true;
+      final savedStage = prefs.getString('v3.landscapeStageStyle') ?? 'split';
+      landscapeStageStyle = const {
+        'split',
+        'vinyl',
+        'coverFlow',
+        'standbyClock',
+        'galleryWall',
+      }.contains(savedStage)
+          ? savedStage
+          : 'split';
       lyricRenderMode = prefs.getString('v3.lyricRenderMode') ?? 'karaoke';
       lyricSourcePref = prefs.getString('v3.lyricSourcePref') ?? 'auto';
       lyricFontFamily = prefs.getString('v3.lyricFontFamily') ?? 'system';
@@ -1015,10 +1211,18 @@ class MeluneAppState extends ChangeNotifier {
       lyricSeekMode = prefs.getBool('v3.lyricSeekMode') ?? true;
       miniPlayerShowLyrics = prefs.getBool('v3.miniPlayerLyrics') ?? true;
       showLockScreenLyrics = prefs.getBool('v3.lockScreenLyrics') ?? true;
-      liveLyricPreferTitle = prefs.getBool('v3.liveLyricTitle') ?? false;
+      liveLyricPreferTitle = prefs.getBool('v3.liveLyricTitle') ?? true;
       bluetoothCarLyrics = prefs.getBool('v3.btCarLyrics') ?? true;
       autoLandscapeNowPlaying = prefs.getBool('v3.autoLandscape') ?? true;
       audioCacheMaxMb = prefs.getInt('v3.audioCacheMaxMb') ?? 2048;
+      final savedOrder = prefs.getStringList('v3.homeShortcutOrder');
+      if (savedOrder != null && savedOrder.isNotEmpty) {
+        homeShortcutOrder = List<String>.from(savedOrder);
+      }
+      final savedHidden = prefs.getStringList('v3.homeShortcutHidden');
+      if (savedHidden != null) {
+        hiddenHomeShortcuts = savedHidden.toSet();
+      }
       updateChannel = prefs.getString('v3.updateChannel') ?? 'beta';
       updateMirrorMode = prefs.getString('v3.updateMirrorMode') ?? 'auto';
       autoCheckUpdate = prefs.getBool('v3.autoCheckUpdate') ?? true;
@@ -1070,6 +1274,7 @@ class MeluneAppState extends ChangeNotifier {
           _playlistTrackCache[favoriteCacheKey] = (
             songs: favList,
             total: (decFav['total'] as num?)?.toInt() ?? favList.length,
+            totalVer: (decFav['totalVer'] as num?)?.toInt() ?? 0,
             fetchedAtMs: (decFav['ts'] as num?)?.toInt() ?? 0,
           );
           _rebuildFavoriteIndex(favList);
@@ -1098,6 +1303,7 @@ class MeluneAppState extends ChangeNotifier {
               _playlistTrackCache['$k'] = (
                 songs: list,
                 total: (v['total'] as num?)?.toInt() ?? list.length,
+                totalVer: (v['totalVer'] as num?)?.toInt() ?? 0,
                 fetchedAtMs: (v['ts'] as num?)?.toInt() ?? 0,
               );
             }
@@ -1271,7 +1477,60 @@ class MeluneAppState extends ChangeNotifier {
       }
     } catch (_) {}
     hydrateCovers();
+    authHydrated = true;
     notifyListeners();
+    final cachedFavs = _playlistTrackCache[favoriteCacheKey]?.songs;
+    if (queue.isNotEmpty || (cachedFavs != null && cachedFavs.isNotEmpty)) {
+      unawaited(
+        MeluneNativePlayer.instance.syncBrowseCatalogs(
+          queue: queue.isNotEmpty ? queue : null,
+          favorites: cachedFavs,
+        ),
+      );
+    }
+  }
+
+  Future<void> _syncLiveServiceSnapshotOnReattach() async {
+    final snap = await MeluneNativePlayer.instance.getLivePlaybackSnapshot();
+    if (snap == null || snap['active'] != true) return;
+    final livePlaying = snap['isPlaying'] == true;
+    final livePos = (snap['positionMs'] as num?)?.toInt() ?? 0;
+    final liveDur = (snap['durationMs'] as num?)?.toInt() ?? 0;
+    final liveHash = (snap['hash'] ?? '').toString().trim();
+    final liveTitle = (snap['title'] ?? '').toString().trim();
+    final liveArtist = (snap['artist'] ?? '').toString().trim();
+    final liveAlbum = (snap['album'] ?? '').toString().trim();
+    final liveCover = (snap['coverUrl'] ?? '').toString().trim();
+    final liveSongId = (snap['songId'] ?? '').toString().trim();
+    final liveIdx = (snap['queueIndex'] as num?)?.toInt() ?? -1;
+
+    if (queue.isEmpty && liveTitle.isNotEmpty) {
+      queue = [
+        Song(
+          id: liveSongId.isNotEmpty ? liveSongId : (liveHash.isNotEmpty ? liveHash : 'live_reattach'),
+          hash: liveHash,
+          title: liveTitle,
+          artist: liveArtist.isNotEmpty ? liveArtist : '未知歌手',
+          album: liveAlbum,
+          coverUrl: liveCover,
+          durationSec: (liveDur / 1000).round(),
+        ),
+      ];
+      currentIndex = 0;
+    } else if (liveIdx >= 0 && liveIdx < queue.length) {
+      currentIndex = liveIdx;
+    }
+    if (currentSong != null) {
+      _needsColdResumeLoad = false;
+      isPlaying = livePlaying;
+      if (livePos > 0) {
+        positionMs = livePos;
+        positionMsNotifier.value = livePos;
+      }
+      if (liveDur > 0) durationMs = liveDur;
+      _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
+      notifyListeners();
+    }
   }
 
   /// Persists the current playback session immediately (called on pause, track change, lifecycle pause).
@@ -1502,8 +1761,45 @@ class MeluneAppState extends ChangeNotifier {
 
   void setLyricBlurEnabled(bool enabled) {
     lyricBlurEnabled = enabled;
+    lyricBlurStrength = enabled ? 'gentle' : 'off';
     if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
-    _savePref((p) => p.setBool('v3.lyricBlur', enabled));
+    _savePref((p) async {
+      await p.setBool('v3.lyricBlur', enabled);
+      await p.setString('v3.lyricBlurStrength', lyricBlurStrength);
+    });
+    notifyListeners();
+  }
+
+  void setLyricBlurStrength(String strength) {
+    final clean = (strength == 'off' || strength == 'cinema') ? strength : 'gentle';
+    lyricBlurStrength = clean;
+    lyricBlurEnabled = clean != 'off';
+    if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
+    _savePref((p) async {
+      await p.setString('v3.lyricBlurStrength', clean);
+      await p.setBool('v3.lyricBlur', lyricBlurEnabled);
+    });
+    notifyListeners();
+  }
+
+  void setDesktopAmbientTint(bool enabled) {
+    desktopAmbientTint = enabled;
+    _savePref((p) => p.setBool('v3.desktopAmbientTint', enabled));
+    notifyListeners();
+  }
+
+  void setLandscapeStageStyle(String style) {
+    if (!const {
+      'split',
+      'vinyl',
+      'coverFlow',
+      'standbyClock',
+      'galleryWall',
+    }.contains(style)) {
+      return;
+    }
+    landscapeStageStyle = style;
+    _savePref((p) => p.setString('v3.landscapeStageStyle', style));
     notifyListeners();
   }
 
@@ -1557,6 +1853,7 @@ class MeluneAppState extends ChangeNotifier {
     lyricAlignment = 'auto';
     lyricFontScale = 1.0;
     lyricBlurEnabled = true;
+    lyricBlurStrength = 'gentle';
     _savePref((p) async {
       await p.setString('v3.lyricFontFamily', 'system');
       await p.setString('v3.lyricHighlightColor', 'white');
@@ -1564,6 +1861,7 @@ class MeluneAppState extends ChangeNotifier {
       await p.setString('v3.lyricAlignment', 'auto');
       await p.setDouble('v3.lyricScale', 1.0);
       await p.setBool('v3.lyricBlur', true);
+      await p.setString('v3.lyricBlurStrength', 'gentle');
     });
     showToast('已恢复默认歌词排版样式');
     notifyListeners();
@@ -2075,6 +2373,62 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Resolves ordered Home Quick Hub & Extension card IDs (Issue #149).
+  List<String> resolvedHomeShortcutIds(List<String> allAvailableIds) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final id in homeShortcutOrder) {
+      if (allAvailableIds.contains(id) && seen.add(id)) {
+        out.add(id);
+      }
+    }
+    for (final id in allAvailableIds) {
+      if (seen.add(id)) out.add(id);
+    }
+    return out;
+  }
+
+  void moveHomeShortcut(String id, int delta, List<String> allAvailableIds) {
+    final ordered = resolvedHomeShortcutIds(allAvailableIds);
+    final idx = ordered.indexOf(id);
+    if (idx < 0) return;
+    final nextIdx = (idx + delta).clamp(0, ordered.length - 1);
+    if (nextIdx == idx) return;
+    final item = ordered.removeAt(idx);
+    ordered.insert(nextIdx, item);
+    homeShortcutOrder = ordered;
+    if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
+    _savePref((p) => p.setStringList('v3.homeShortcutOrder', ordered));
+    notifyListeners();
+  }
+
+  void toggleHomeShortcutVisible(String id) {
+    final next = Set<String>.from(hiddenHomeShortcuts);
+    if (!next.add(id)) {
+      next.remove(id);
+    }
+    hiddenHomeShortcuts = next;
+    if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
+    _savePref((p) => p.setStringList('v3.homeShortcutHidden', next.toList()));
+    notifyListeners();
+  }
+
+  void resetHomeShortcuts() {
+    homeShortcutOrder = const [
+      'builtin:connect',
+      'builtin:audio_fx',
+      'builtin:lyric_workshop',
+      'builtin:replay',
+    ];
+    hiddenHomeShortcuts = <String>{};
+    if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
+    _savePref((p) async {
+      await p.remove('v3.homeShortcutOrder');
+      await p.remove('v3.homeShortcutHidden');
+    });
+    notifyListeners();
+  }
+
   void setUpdateChannel(String ch) {
     updateChannel = ch;
     _savePref((p) => p.setString('v3.updateChannel', ch));
@@ -2200,6 +2554,20 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void applyCustomEqBands(List<double> bands, {String? presetId}) {
+    if (bands.length != 10) return;
+    eqPresetId = (presetId != null && presetId.trim().isNotEmpty) ? presetId.trim() : 'custom';
+    eqBands = bands.map((v) => v.clamp(-12.0, 12.0)).toList();
+    MeluneNativeSystem.instance.haptic('selection');
+    MeluneNativePlayer.instance.setEqPreset(eqPresetId);
+    MeluneNativePlayer.instance.setEqBands(eqBands);
+    _savePref((p) async {
+      await p.setString('v3.eqPreset', eqPresetId);
+      await p.setString('v3.eqBands', jsonEncode(eqBands));
+    });
+    notifyListeners();
+  }
+
   void updateEqBand(int idx, double db) {
     if (idx < 0 || idx >= eqBands.length) return;
     eqPresetId = 'custom';
@@ -2238,9 +2606,7 @@ class MeluneAppState extends ChangeNotifier {
   }
 
   void toggleHideCredits() {
-    hideCreditsLines = !hideCreditsLines;
-    _savePref((p) => p.setBool('v3.hideCredits', hideCreditsLines));
-    notifyListeners();
+    setAmllLyricPurify(!hideCreditsLines);
   }
 
   void toggleCoverLyricsPreview() {
@@ -2416,6 +2782,7 @@ class MeluneAppState extends ChangeNotifier {
               if (!isPlaylistCacheFresh(
                 favoriteCacheKey,
                 expectedCount: fav.songCount,
+                expectedTotalVer: fav.totalVer,
               )) {
                 final allFav = await KugouApi.instance.fetchAllPlaylistTracks(
                   globalCollectionId: fav.globalCollectionId,
@@ -2430,6 +2797,7 @@ class MeluneAppState extends ChangeNotifier {
                     favoriteCacheKey,
                     allFav.songs,
                     total: math.max(allFav.total, fav.songCount),
+                    totalVer: fav.totalVer,
                   );
                 }
               }
@@ -2572,14 +2940,24 @@ class MeluneAppState extends ChangeNotifier {
   }
 
   /// Called by PlaylistDetailPage whenever "我喜欢" completes a full paginated sync.
-  void syncFavoritesFromFullList(List<Song> songs, {int? total}) {
+  void syncFavoritesFromFullList(
+    List<Song> songs, {
+    int? total,
+    int totalVer = 0,
+  }) {
     _rebuildFavoriteIndex(songs);
-    cachePlaylistTracks(favoriteCacheKey, songs, total: total ?? songs.length);
+    cachePlaylistTracks(
+      favoriteCacheKey,
+      songs,
+      total: total ?? songs.length,
+      totalVer: totalVer,
+    );
     final favIdx = userPlaylists.indexWhere((p) => p.isFavorite);
     if (favIdx >= 0 && songs.isNotEmpty) {
       final fp = userPlaylists[favIdx];
-      final newestCover = songs.first.hdCoverUrl.isNotEmpty
-          ? songs.first.hdCoverUrl
+      final newestList = KugouApi.sortPlaylistSongs(songs, PlaylistSortMode.newest);
+      final newestCover = newestList.isNotEmpty && newestList.first.hdCoverUrl.isNotEmpty
+          ? newestList.first.hdCoverUrl
           : fp.coverUrl;
       final updated = List<PlaylistSummary>.from(userPlaylists);
       updated[favIdx] = PlaylistSummary(
@@ -2594,6 +2972,8 @@ class MeluneAppState extends ChangeNotifier {
         isCollected: fp.isCollected,
         isFavorite: fp.isFavorite,
         isPrivate: fp.isPrivate,
+        createGid: fp.createGid,
+        totalVer: totalVer > 0 ? totalVer : fp.totalVer,
       );
       userPlaylists = updated;
     }
@@ -2622,47 +3002,41 @@ class MeluneAppState extends ChangeNotifier {
   /// 现在改成从「猜你喜欢」私人 FM（`/v2/personal_recommend`）连续取，
   /// 按 hash 排除当前列表、已不感兴趣以及今天已经换出来过的歌，凑满一批。
   Future<void> refreshDailyBatch() async {
-    if (!isLoggedIn || refreshDailyBusy) return;
+    if (!isLoggedIn) {
+      showToast('请先登录酷狗账号');
+      return;
+    }
+    if (refreshDailyBusy) return;
     refreshDailyBusy = true;
-    showToast('正在为你换一批新歌…');
     try {
-      final exclude = <String>{
-        ...dailySongs.map((s) => s.hash.toLowerCase()),
-        ...dailyDislikedKeys,
-        ..._dailyServedKeys,
-      }..removeWhere((k) => k.isEmpty);
-
-      final picked = <Song>[];
-      final pickedKeys = <String>{};
-      // 单次 FM 只回 10~20 首且会混入老歌，最多取 8 轮尽量补齐 30 首。
-      for (var round = 0; round < 8 && picked.length < 30; round++) {
-        List<Song> batch;
-        try {
-          batch = await KugouApi.instance.getPersonalFm(
-            mode: round.isEven ? 'normal' : activeFmMode,
-            songPoolId: round % 3,
-          );
-        } catch (_) {
-          continue;
-        }
-        for (final s in batch) {
-          final key = s.hash.toLowerCase();
-          if (key.isEmpty) continue;
-          if (exclude.contains(key) || pickedKeys.contains(key)) continue;
-          pickedKeys.add(key);
-          picked.add(s);
-          if (picked.length >= 30) break;
-        }
+      showToast('正在为你换一批新精选…');
+      for (final s in dailySongs) {
+        final k = s.hash.isNotEmpty ? s.hash.toLowerCase() : s.id;
+        if (k.isNotEmpty) _dailySeenKeys.add(k);
       }
-
-      if (picked.length < 8) {
-        showToast('能换的新歌都用完了，明天再来一批');
-        return;
+      final seeds = <Song>[...recentPlays.take(10), ...dailySongs.take(12)];
+      final fresh = await KugouApi.instance.getFreshDailyBatch(
+        seedSongs: seeds,
+        excludeKeys: {...dailyDislikedKeys, ..._dailySeenKeys},
+        batchIndex: _dailyBatchIndex++,
+        limit: 30,
+      );
+      if (fresh.isNotEmpty) {
+        final filtered = fresh
+            .where((s) => !dailyDislikedKeys.contains(s.hash.toLowerCase()))
+            .toList();
+        final nextBatch = filtered.isNotEmpty ? filtered : fresh;
+        dailySongs = nextBatch;
+        for (final s in nextBatch) {
+          final k = s.hash.isNotEmpty ? s.hash.toLowerCase() : s.id;
+          if (k.isNotEmpty) _dailySeenKeys.add(k);
+        }
+        if (_dailySeenKeys.length > 240) _dailySeenKeys.clear();
+        showToast('已为你换一批 ${nextBatch.length} 首新精选');
+      } else {
+        showToast('暂未获取到更多新推荐，请稍后重试');
       }
-      _dailyServedKeys.addAll(pickedKeys);
-      dailySongs = picked;
       notifyListeners();
-      showToast('已换一批 · ${picked.length} 首新歌');
     } finally {
       refreshDailyBusy = false;
     }
@@ -2735,6 +3109,7 @@ class MeluneAppState extends ChangeNotifier {
     // 设置页手动）再排队。
     hydrateCovers();
     notifyListeners();
+    unawaited(MeluneNativePlayer.instance.syncBrowseCatalogs(local: localSongs));
   }
 
   /// 左滑删除本地曲目：先从列表同步摘掉（Dismissible 要求同一帧内消失），
@@ -2890,6 +3265,7 @@ class MeluneAppState extends ChangeNotifier {
     int startIndex, {
     bool personalFm = false,
     bool shuffle = false,
+    bool resetSequentialMode = false,
   }) async {
     if (tracks.isEmpty) return;
     _priorityUpNextQueue.clear();
@@ -2898,10 +3274,19 @@ class MeluneAppState extends ChangeNotifier {
       final copy = List<Song>.from(tracks)..shuffle();
       queue = copy;
       playMode = PlayMode.shuffle;
+      _savePref((p) => p.setString('v3.playMode', playMode.id));
+      unawaited(MeluneNativePlayer.instance.setPlayModeState(playMode));
+      unawaited(MeluneNativePlayer.instance.syncBrowseCatalogs(queue: queue));
       await playAtIndex(0);
       return;
     }
+    if (resetSequentialMode && playMode == PlayMode.shuffle) {
+      playMode = PlayMode.sequence;
+      _savePref((p) => p.setString('v3.playMode', playMode.id));
+      unawaited(MeluneNativePlayer.instance.setPlayModeState(playMode));
+    }
     queue = List<Song>.from(tracks);
+    unawaited(MeluneNativePlayer.instance.syncBrowseCatalogs(queue: queue));
     final idx = startIndex.clamp(0, queue.length - 1);
     await playAtIndex(idx);
   }
@@ -2967,6 +3352,7 @@ class MeluneAppState extends ChangeNotifier {
         cand.sourceId.substring(3),
         song,
         quality: preferredQuality.apiValue,
+        kgHash: await _kugouHashHint(song),
       );
     } else {
       st = await pluginHub.resolveAudioCandidate(
@@ -3012,6 +3398,15 @@ class MeluneAppState extends ChangeNotifier {
       autoPlay: true,
       headers: st.headers,
     );
+    if (seq == _trackSeq && lyrics.lines.isNotEmpty) {
+      unawaited(
+        MeluneNativePlayer.instance.syncLyricsTimeline(
+          lyrics,
+          offsetMs: lyricOffsetFor(song),
+          showTranslation: showTranslation,
+        ),
+      );
+    }
     isPlaying = true;
     isBuffering = false;
     if (switchingTrack) {
@@ -3135,6 +3530,7 @@ class MeluneAppState extends ChangeNotifier {
           resolved = await LxSourceManager.instance.resolve(
             song,
             quality: quality.apiValue,
+            kgHash: await _kugouHashHint(song),
           );
         } catch (e) {
           debugPrint('[LX] priority resolve failed: $e');
@@ -3165,6 +3561,7 @@ class MeluneAppState extends ChangeNotifier {
         resolved = await LxSourceManager.instance.resolve(
           song,
           quality: quality.apiValue,
+          kgHash: await _kugouHashHint(song),
         );
         if (resolved != null) {
           final label = resolved.sourceLabel ?? '洛雪音源';
@@ -3183,28 +3580,41 @@ class MeluneAppState extends ChangeNotifier {
   final Map<String, Song> _chartMatchCache = <String, Song>{};
   final Set<String> _chartMatchMiss = <String>{};
 
-  Future<ResolvedPlayStream?> _resolveByKugouSearch(
-    Song song,
-    AudioQuality quality,
-  ) async {
+  /// 拿一首歌的酷狗 hash：本曲自带就用它，跨平台曲目按同名匹配查一个。
+  Future<String> _kugouHashHint(Song song) async {
+    if (song.hash.isNotEmpty) return song.hash;
+    final hit = await _matchKugouSong(song);
+    return hit?.hash ?? '';
+  }
+
+  /// 按「歌名 + 歌手」在酷狗里找同一首歌（带 hash），找不到返回 null。
+  Future<Song?> _matchKugouSong(Song song) async {
     final key = song.normalizedMatchKey;
     if (key.isEmpty) return null;
     if (_chartMatchMiss.contains(key)) return null;
     var hit = _chartMatchCache[key];
+    if (hit != null) return hit;
+    final keyword =
+        '${song.title} ${song.resolvedArtists.isEmpty ? '' : song.resolvedArtists.first.name}'
+            .trim();
+    final results = await KugouApi.instance
+        .searchSongs(keyword, pageSize: 12)
+        .catchError((_) => const <Song>[]);
+    hit = _pickSameSong(song, results);
     if (hit == null) {
-      final keyword =
-          '${song.title} ${song.resolvedArtists.isEmpty ? '' : song.resolvedArtists.first.name}'
-              .trim();
-      final results = await KugouApi.instance
-          .searchSongs(keyword, pageSize: 12)
-          .catchError((_) => const <Song>[]);
-      hit = _pickSameSong(song, results);
-      if (hit == null) {
-        _chartMatchMiss.add(key);
-        return null;
-      }
-      _chartMatchCache[key] = hit;
+      _chartMatchMiss.add(key);
+      return null;
     }
+    _chartMatchCache[key] = hit;
+    return hit;
+  }
+
+  Future<ResolvedPlayStream?> _resolveByKugouSearch(
+    Song song,
+    AudioQuality quality,
+  ) async {
+    final hit = await _matchKugouSong(song);
+    if (hit == null) return null;
     final st = await KugouApi.instance.resolveSongStream(hit, quality);
     if (st == null || st.url.isEmpty) return null;
     return ResolvedPlayStream(
@@ -3253,88 +3663,11 @@ class MeluneAppState extends ChangeNotifier {
     return s.trim();
   }
 
-  /// 自检：把当前已导入的音源状态、以及拿一首真歌去要播放地址的结果打到 hilog。
-  Future<void> _lxResolveSelfTest() async {
-    final manager = LxSourceManager.instance;
-    await LxJsEngine.instance.logVia(
-      '[SELFTEST] sources=' +
-          manager.sources
-              .map((e) =>
-                  '${e.fileName}:${e.status}:${e.sources.keys.join("/")}:${e.error}')
-              .join(' || '),
-    );
-    final pool = <Song>[
-      ...newSongs,
-      ...recentPlays,
-      ...dailySongs,
-    ].where((s) => s.hash.isNotEmpty).toList();
-    if (pool.isEmpty) {
-      await LxJsEngine.instance.logVia('[SELFTEST] no song with hash to resolve');
-      return;
-    }
-    LxSourceManager.verbose = true;
-    try {
-      for (final song in pool.take(2)) {
-        final resolved = await manager.resolve(song);
-        await LxJsEngine.instance.logVia(
-          '[SELFTEST] resolve "${song.title}"/"${song.artist}" platform=${song.sourcePlatform} '
-          'hash=${song.hash} => ${resolved == null ? "null" : "${resolved.sourceLabel} ${resolved.quality.name} ${resolved.url.substring(0, resolved.url.length.clamp(0, 100))}"}',
-        );
-        if (resolved != null) {
-          final probe = await _probeStreamUrl(resolved.url);
-          await LxJsEngine.instance.logVia('[SELFTEST] url verify => $probe');
-        }
-        final lxLyric = await manager.lyricFor(song);
-        await LxJsEngine.instance.logVia(
-          '[SELFTEST] lx lyric => ${lxLyric == null ? "null" : "len=${lxLyric.length}"}',
-        );
-      }
-      // 拿一首确定有歌词的歌，跑一遍「洛雪源 → LRC → 解析」的完整链路
-      try {
-        const probeSong = Song(
-          id: 'lxprobe',
-          hash: '',
-          title: '光年之外',
-          artist: '邓紫棋',
-        );
-        final parsed = await MultiLyricService.instance.fetchForSong(
-          probeSong,
-          preferredSource: 'lx',
-        );
-        final first = parsed.lines.isEmpty ? '' : parsed.lines.first.text;
-        await LxJsEngine.instance.logVia(
-          '[SELFTEST] lx lyric parsed lines=${parsed.lines.length} first="$first"',
-        );
-      } catch (e) {
-        await LxJsEngine.instance.logVia('[SELFTEST] lx lyric parsed failed: $e');
-      }
-    } finally {
-      LxSourceManager.verbose = false;
-    }
-  }
-
-  /// 取到的地址到底能不能下？拿 1KB 试探，能拿到 200/206 + 音频类型才算真取址成功。
-  Future<String> _probeStreamUrl(String url) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-    try {
-      final req = await client.getUrl(Uri.parse(url));
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1023');
-      final resp = await req.close();
-      final bytes = await resp.fold<int>(0, (a, chunk) => a + chunk.length);
-      final ct = resp.headers.contentType?.mimeType ?? '';
-      return 'HTTP ${resp.statusCode} ${ct.isEmpty ? "(no type)" : ct} recv=${bytes}B';
-    } catch (e) {
-      return 'probe error: $e';
-    } finally {
-      client.close(force: true);
-    }
-  }
-
   /// Concurrently pre-resolves up to the next 2 tracks (including hashless plugin tracks)
   /// and pushes them to native ExoPlayer Media3 queue + SimpleCache pre-cacher so background
   /// & screen-off playback transitions gaplessly without stalling (Fixes #131).
-  Future<void> _prefetchUpcomingTracks(int seq) async {
-    if (queue.length <= 1 || playMode == PlayMode.repeatOne) return;
+  Future<bool> _prefetchUpcomingTracks(int seq) async {
+    if (queue.length <= 1 || playMode == PlayMode.repeatOne) return false;
     final candidates = <({int queueIndex, Song song})>[];
     final seenIds = <String>{if (currentSong != null) currentSong!.id};
 
@@ -3355,7 +3688,7 @@ class MeluneAppState extends ChangeNotifier {
         }
       }
     }
-    if (candidates.isEmpty) return;
+    if (candidates.isEmpty) return false;
 
     final resolvedList = await Future.wait(
       candidates.map((c) async {
@@ -3390,11 +3723,11 @@ class MeluneAppState extends ChangeNotifier {
         }
       }),
     );
-    if (seq != _trackSeq) return;
+    if (seq != _trackSeq) return false;
     final valid = resolvedList.whereType<Map<String, dynamic>>().toList();
-    if (valid.isNotEmpty) {
-      unawaited(MeluneNativePlayer.instance.syncUpcomingTracks(valid));
-    }
+    if (valid.isEmpty) return false;
+    unawaited(MeluneNativePlayer.instance.syncUpcomingTracks(valid));
+    return true;
   }
 
   Future<void> playAtIndex(int idx, {int startPositionMs = 0, bool autoPlay = true}) async {
@@ -3489,6 +3822,20 @@ class MeluneAppState extends ChangeNotifier {
       );
     }
     if (seq != _trackSeq) return;
+    // CRITICAL RACE FIX (#137 / #139 / OriginOS 7):
+    // `_loadLyricsFor` runs concurrently and often resolves BEFORE `_resolvePlayableStream` +
+    // `loadAndPlay` finishes; `loadAndPlay` resets `desktopLyricTimeline` & `ColorOsLyricsPublisher`.
+    // Re-sync the loaded timeline immediately after native track load so Dynamic Island, Atomic
+    // Island, Fluid Cloud & Bluetooth AVRCP ALWAYS receive online lyrics!
+    if (lyrics.lines.isNotEmpty) {
+      unawaited(
+        MeluneNativePlayer.instance.syncLyricsTimeline(
+          lyrics,
+          offsetMs: lyricOffsetFor(song),
+          showTranslation: showTranslation,
+        ),
+      );
+    }
     isPlaying = autoPlay;
     isBuffering = false;
     _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -3504,6 +3851,13 @@ class MeluneAppState extends ChangeNotifier {
   Future<void> _reloadCurrentTrackAtQuality(AudioQuality q) async {
     final song = currentSong;
     if (song == null || song.isLocal) return;
+    final wasPlaying = isPlaying;
+    if (_needsColdResumeLoad && !wasPlaying) {
+      activeQuality = q;
+      showToast('已切换至 ${q.label}，播放时将自动按该音质加载');
+      notifyListeners();
+      return;
+    }
     final resumePos = interpolatedPositionMs;
     final seq = ++_trackSeq;
     isBuffering = true;
@@ -3543,9 +3897,20 @@ class MeluneAppState extends ChangeNotifier {
       trackSeq: seq,
       queueIndex: currentIndex,
       startPositionMs: resumePos,
-      autoPlay: true,
+      autoPlay: wasPlaying,
       headers: resolved.headers,
     );
+    isPlaying = wasPlaying;
+    _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (seq == _trackSeq && lyrics.lines.isNotEmpty) {
+      unawaited(
+        MeluneNativePlayer.instance.syncLyricsTimeline(
+          lyrics,
+          offsetMs: lyricOffsetFor(song),
+          showTranslation: showTranslation,
+        ),
+      );
+    }
     if (resolved.quality == q) {
       showToast('已切换至 ${resolved.quality.label}');
     } else {
@@ -3628,6 +3993,9 @@ class MeluneAppState extends ChangeNotifier {
     unawaited(_loadClimaxFor(song, _trackSeq));
     unawaited(_loadCommentCountFor(song, _trackSeq));
     unawaited(MeluneNativePlayer.instance.setFavoriteState(isFavorite(song)));
+    // 冷启由原生直接起播（卡片/续播）时不会走 loadAndPlay，这条预热也就没人排：
+    // 于是「下一首」只能现场烘（实测 2.8s 干等）。续播接上后立刻把下两首预热排上。
+    unawaited(_prefetchUpcomingTracks(_trackSeq));
   }
 
   Future<void> togglePlay() async {
@@ -3657,7 +4025,7 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> seekTo(int targetMs) async {
+  Future<void> seekTo(int targetMs, {bool autoPlayIfPaused = true}) async {
     final cap = effectiveDurationMs;
     final clamped = cap > 0 ? targetMs.clamp(0, cap) : math.max(0, targetMs);
     positionMs = clamped;
@@ -3665,7 +4033,22 @@ class MeluneAppState extends ChangeNotifier {
     _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
     final line = liveLyricLine;
     if (liveLyricNotifier.value != line) liveLyricNotifier.value = line;
+    if (_needsColdResumeLoad && currentSong != null) {
+      if (autoPlayIfPaused) {
+        await playAtIndex(currentIndex, startPositionMs: clamped, autoPlay: true);
+      } else {
+        notifyListeners();
+      }
+      return;
+    }
     await MeluneNativePlayer.instance.seekTo(clamped);
+    if (autoPlayIfPaused && !isPlaying && currentSong != null) {
+      isPlaying = true;
+      _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
+      await MeluneNativePlayer.instance.play();
+      unawaited(pluginHub.syncRuntimeSnapshot());
+      notifyListeners();
+    }
   }
 
   Future<void> jumpToChorus() async {
@@ -3768,6 +4151,7 @@ class MeluneAppState extends ChangeNotifier {
       );
       if (rawLocal.trim().isNotEmpty) {
         parsed = KrcParser.parseAuto(rawLocal, sourceLabel: '内嵌歌词');
+        parsed = await pluginHub.filterLyricsWithPlugins(song, parsed);
       }
     }
     if (parsed.lines.isEmpty) {
@@ -3779,8 +4163,12 @@ class MeluneAppState extends ChangeNotifier {
       );
     }
     if (seq != _trackSeq) return;
-    if (amllLyricPurify && parsed.lines.isNotEmpty) {
-      parsed = KrcParser.purifyAmll(parsed);
+    if ((amllLyricPurify || hideCreditsLines) && parsed.lines.isNotEmpty) {
+      parsed = KrcParser.purifyAmll(
+        parsed,
+        trackTitle: song.title,
+        trackArtist: song.artist,
+      );
     }
     lyrics = parsed;
     loadingLyrics = false;
@@ -4052,6 +4440,10 @@ class MeluneAppState extends ChangeNotifier {
     _persistListeningStats();
     pluginHub.removeListener(notifyListeners);
     _toastTimer?.cancel();
+    _sleepTimer?.cancel();
+    _startupProbeTimer?.cancel();
+    _startupProbeTimer2?.cancel();
+    MeluneCoverStore.instance.removeListener(_onCoverStoreChanged);
     _nativeSub?.cancel();
     _downloadEventSub?.cancel();
     positionMsNotifier.dispose();

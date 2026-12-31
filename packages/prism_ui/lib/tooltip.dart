@@ -60,6 +60,7 @@ class _TooltipBox extends StatelessWidget {
       TargetPlatform.linux ||
       TargetPlatform.windows => true,
       TargetPlatform.android ||
+      TargetPlatform.ohos ||
       TargetPlatform.fuchsia ||
       TargetPlatform.iOS => false,
     };

@@ -21,6 +21,19 @@ const HEARTBEAT_FILE: string = 'melune_v3_app_heartbeat';
 const ACK_FILE: string = 'melune_v3_card_ack';
 
 const TICK_MS: number = 1000;
+/** 收卡之后（卡片已静止、心跳停写）降频到 3s 一拍，只为探「又开始播了没」，省电 */
+const SLOW_TICK_MS: number = 3000;
+/** 播放中进度只为了给卡片画进度条：落盘快照没必要每秒写，5s 一次足够 */
+const STATE_WRITE_MS: number = 5000;
+/** formId → dimension 这份表由卡片进程写，本进程读缓存 30s 刷新一次即可，不必每秒读文件 */
+const FORMS_TTL_MS: number = 30000;
+/**
+ * 暂停多久之后「收卡」：停止写心跳、清掉封面 fd、把卡片收敛成静止态。
+ * 卡片靠心跳判活（12s 窗口），心跳一停，卡片十几秒后就把自己当「App 不在」：
+ * 播控点击改走带参拉起 App，也不再每秒等我们推数据 —— 用户暂停去干别的，
+ * 桌面这张卡就不该一直在后台拉着我们每秒跑一圈。
+ */
+const PAUSE_COLLAPSE_MS: number = 120000;
 const DEFAULT_TINT_TOP: string = '#3D3D3F';
 const DEFAULT_TINT_BOT: string = '#343436';
 
@@ -44,6 +57,11 @@ export abstract class MeluneCardHost {
   abstract canPlay(): boolean;
   /** 播放器空载时请 Dart 续播上次会话（Dart 侧 togglePlay 里有冷启续播分支） */
   abstract requestTogglePlay(): void;
+  /**
+   * 暂停期间把长时任务挂住 / 放掉。
+   * 暂停后系统会冻结进程，进程内定时器全停，收卡的 2 分钟计时必须靠长时任务撑着才走得完。
+   */
+  abstract holdCardAlive(on: boolean): void;
 }
 
 interface CardSnapshot {
@@ -87,6 +105,17 @@ export class MeluneCardBridge {
   private coverLoading: boolean = false;
   private coverFdValue: number = -1;
   private pendingOpenNowPlaying: boolean = false;
+  /** 本轮「一直没在播」的起点（毫秒）；0 = 没在计时 */
+  private pausedSince: number = 0;
+  /** 已经收卡：心跳停写、卡片按静止态显示，直到重新开始播放 */
+  private collapsed: boolean = false;
+  /** 上一次把快照写盘的时刻（播放中按 STATE_WRITE_MS 节流） */
+  private lastStateWrite: number = 0;
+  /** formId → dimension 的本地缓存 + 取缓存时刻 */
+  private dimsCache: Record<string, number> = {};
+  private dimsAt: number = 0;
+  /** 心跳文件上一次写盘时刻：卡片判活窗口 12s，3s 写一次绰绰有余 */
+  private lastHeartbeat: number = 0;
 
   constructor(ctx: common.UIAbilityContext, host: MeluneCardHost) {
     this.ctx = ctx;
@@ -97,16 +126,27 @@ export class MeluneCardBridge {
     if (this.ticker !== -1) {
       return;
     }
+    this.collapsed = false;
+    this.pausedSince = 0;
     this.subscribeActions();
     this.tick();
+    this.setTickInterval(TICK_MS);
+    hilog.info(DOMAIN, TAG, 'card bridge started');
+  }
+
+  /** 换节奏：播放中/暂停宽限期 1s 一拍，收卡后 3s 一拍（只为探活） */
+  private setTickInterval(ms: number): void {
+    if (this.ticker !== -1) {
+      clearInterval(this.ticker);
+      this.ticker = -1;
+    }
     this.ticker = setInterval(() => {
       this.tick();
       if (this.pendingOpenNowPlaying) {
         this.pendingOpenNowPlaying = false;
         this.host.openNowPlaying();
       }
-    }, TICK_MS);
-    hilog.info(DOMAIN, TAG, 'card bridge started');
+    }, ms);
   }
 
   stop(): void {
@@ -230,6 +270,30 @@ export class MeluneCardBridge {
   // ---- 每秒一拍：读宿主实时态 → 落盘 → 推卡片 ----
 
   private tick(): void {
+    const playingNow: boolean = this.host.isPlaying();
+    // 收卡之后、音乐还没响：这一拍什么都不做（不写心跳、不拉封面、不推卡片），
+    // 只留一个「是不是又开始播了」的探针，恢复播放立刻解除收卡。
+    if (this.collapsed) {
+      if (!playingNow) {
+        return;
+      }
+      this.collapsed = false;
+      this.pausedSince = 0;
+      this.setTickInterval(TICK_MS);
+      hilog.info(DOMAIN, TAG, 'card un-collapse: playback resumed');
+    } else if (playingNow) {
+      this.releaseHold();
+      this.pausedSince = 0;
+    } else {
+      if (this.pausedSince === 0) {
+        this.pausedSince = Date.now();
+        // 暂停刚发生：把长时任务续上，别让系统把进程冻住（冻住就没人能跑完 2 分钟计时）
+        this.acquireHold();
+      } else if (Date.now() - this.pausedSince >= PAUSE_COLLAPSE_MS) {
+        this.collapseIdle();
+        return;
+      }
+    }
     const coverUrl: string = this.host.coverUrl();
     const title: string = this.host.title();
     if (coverUrl.length > 0) {
@@ -245,9 +309,61 @@ export class MeluneCardBridge {
       durationMs: this.host.durationMs(),
       favorite: this.host.isFavorite()
     };
-    this.writeFile(HEARTBEAT_FILE, `${Date.now()}`);
+    const now: number = Date.now();
+    if (now - this.lastHeartbeat >= 3000) {
+      this.lastHeartbeat = now;
+      this.writeFile(HEARTBEAT_FILE, `${now}`);
+    }
     const changed: boolean = this.saveState(snap);
     this.pushForms(snap, changed);
+  }
+
+  /**
+   * 暂停满 2 分钟：把卡片收敛成静止态并停写心跳。
+   * 顺序有讲究 —— 先推最后一帧（还带 hb，卡片当场把进度归零、图标变 ▶），
+   * 再把心跳文件写成 0、关掉封面 fd；等卡片的 12s 判活窗口过去，
+   * 它自己就认为 App 不在，点击改走带参拉起，不再每秒等我们推送。
+   */
+  /** 暂停宽限期：持有长时任务，进程不会被冻，tick 才能走到 2 分钟 */
+  private holding: boolean = false;
+
+  private acquireHold(): void {
+    if (this.holding) {
+      return;
+    }
+    this.holding = true;
+    this.host.holdCardAlive(true);
+  }
+
+  private releaseHold(): void {
+    if (!this.holding) {
+      return;
+    }
+    this.holding = false;
+    this.host.holdCardAlive(false);
+  }
+
+  private collapseIdle(): void {
+    this.collapsed = true;
+    const prev: CardSnapshot | undefined = this.last;
+    const idle: CardSnapshot = prev === undefined
+      ? {
+        title: '', artist: '', lyric: '', coverTag: '', playing: false,
+        positionMs: 0, durationMs: 0, favorite: false
+      }
+      : {
+        title: prev.title, artist: prev.artist, lyric: prev.lyric, coverTag: prev.coverTag,
+        playing: false, positionMs: 0, durationMs: prev.durationMs, favorite: prev.favorite
+      };
+    this.saveState(idle);
+    this.pushForms(idle, true, 0);
+    this.writeFile(HEARTBEAT_FILE, '0');
+    this.closeCoverFd();
+    hilog.info(DOMAIN, TAG, 'card collapsed after %{public}dms idle', PAUSE_COLLAPSE_MS);
+    // 收卡后降频：只剩探活（又开始播了就解除收卡），不必每秒跑一圈
+    this.setTickInterval(SLOW_TICK_MS);
+    // 放长时任务必须放在最后：一放掉系统就会冻进程，前面那次 updateForm 可能还没送出去
+    this.releaseHold();
   }
 
   private sameAs(newSnap: CardSnapshot, oldSnap: CardSnapshot | undefined): boolean {
@@ -264,9 +380,16 @@ export class MeluneCardBridge {
   private saveState(snap: CardSnapshot): boolean {
     const changed: boolean = !this.sameAs(snap, this.last);
     this.last = snap;
+    const now: number = Date.now();
+    // 播放中位置每秒都在变，但「写盘快照」只是给卡片进程首帧用的，5s 一次足够；
+    // 暂停/内容变化必须立刻写（退出、收卡都靠它）。
+    if (!changed && snap.playing && now - this.lastStateWrite < STATE_WRITE_MS) {
+      return changed;
+    }
     if (!changed && !snap.playing) {
       return changed;
     }
+    this.lastStateWrite = now;
     const state: Record<string, Object> = {};
     state['title'] = snap.title;
     state['artist'] = snap.artist;
@@ -328,14 +451,23 @@ export class MeluneCardBridge {
   }
 
   private readFormDimensions(): Record<string, number> {
+    const now: number = Date.now();
+    if (this.dimsAt !== 0 && now - this.dimsAt < FORMS_TTL_MS) {
+      return this.dimsCache;
+    }
     const raw: string = this.readFile(FORMS_FILE);
     if (raw.length === 0) {
-      return {};
+      // 卡片进程还没写过表（刚加卡）：留 8s 后重读即可，别每拍都去碰文件
+      this.dimsCache = {};
+      this.dimsAt = now - FORMS_TTL_MS + 8000;
+      return this.dimsCache;
     }
     try {
-      return JSON.parse(raw) as Record<string, number>;
+      this.dimsCache = JSON.parse(raw) as Record<string, number>;
+      this.dimsAt = now;
+      return this.dimsCache;
     } catch (error) {
-      return {};
+      return this.dimsCache;
     }
   }
 

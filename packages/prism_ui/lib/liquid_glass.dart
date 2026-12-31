@@ -157,21 +157,37 @@ class LiquidGlassStyle {
     return dark
         ? LiquidGlassStyle(
             tint: _darkGlassTint(colorScheme).withValues(alpha: 0.48),
-            contrast: -0.4,
+            contrast: -0.36,
             blur: 0,
-            haze: 0.72,
-            hazeBlur: 15.6,
-            saturation: 1.925,
-            rim: 0.35,
+            haze: 0.64,
+            hazeBlur: 24,
+            refraction: 16,
+            bevel: 16,
+            saturation: 1.95,
+            rim: 0.42,
+            rimWidth: 1.2,
+            rimTail: 0.16,
+            rimFocus: 1.0,
+            rimAdded: 0.46,
+            hairline: 0.22,
+            hairlineSide: 0.80,
           )
         : const LiquidGlassStyle(
-            tint: Color(0x93F4F4F4),
-            contrast: 0.4,
+            tint: Color(0x66FAFAFC),
+            contrast: 0.34,
             blur: 0,
-            haze: 0.72,
-            hazeBlur: 15.6,
-            saturation: 2.1,
-            hairline: 0.35,
+            haze: 0.64,
+            hazeBlur: 24,
+            refraction: 16,
+            bevel: 16,
+            saturation: 2.05,
+            rim: 0.40,
+            rimWidth: 1.2,
+            rimTail: 0.16,
+            rimFocus: 1.0,
+            rimAdded: 0.42,
+            hairline: 0.34,
+            hairlineSide: 0.78,
           );
   }
 
@@ -1350,9 +1366,7 @@ abstract final class _GlassProgram {
   static final _waiting = <VoidCallback>{};
 
   static ui.FragmentProgram? request(VoidCallback onLoaded) {
-    if (_program != null ||
-        _failed ||
-        !ui.ImageFilter.isShaderFilterSupported) {
+    if (_program != null || _failed) {
       return _program;
     }
     _waiting.add(onLoaded);

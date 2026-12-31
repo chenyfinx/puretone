@@ -143,6 +143,30 @@ struct MeluneCard {
   }
 
   /**
+   * 「暂停收卡」的卡片侧收口。
+   * App 一暂停就会停掉长时任务、进程被系统冻结，心跳定格在暂停那一刻 —— 主应用那边
+   * 已经没有时钟能替我们做「2 分钟后收卡」了（bridge 的定时器根本不跑）。所以收卡
+   * 最终只能由卡片自己判：心跳过期 / dead=1 就把进度归零、时间回到 0:00，
+   * 图标随之收敛成 ▶（见 showPause）。
+   */
+  private idleZero(): boolean {
+    if (this.dead === 1) {
+      return true;
+    }
+    return !this.alive();
+  }
+
+  private barPercent(): number {
+    if (this.idleZero()) {
+      return 0;
+    }
+    if (this.progress < 0) {
+      return 0;
+    }
+    return this.progress > 100 ? 100 : this.progress;
+  }
+
+  /**
    * 卡片扩展进程确认「App 不在」时会回推 dead=1。
    * 这一次数据变化就是时钟：把刚才那次点击改成 router 拉起 App，用户只按了一下。
    */
@@ -288,7 +312,7 @@ struct MeluneCard {
     Stack({ alignContent: Alignment.Start }) {
       Row().width('100%').height(h).borderRadius(h / 2).backgroundColor(TRACK)
       Row()
-        .width(`${this.progress}%`)
+        .width(`${this.barPercent()}%`)
         .height(h)
         .borderRadius(h / 2)
         .backgroundColor(BAR_FILL)
@@ -371,6 +395,10 @@ struct MeluneCard {
   }
 
   private curStr(): string {
+    // 收卡（App 冻结/被杀）后不能再挂上一刻的进度，直接回 0:00，和进度条一起归零
+    if (this.idleZero()) {
+      return '0:00';
+    }
     const parts: string[] = this.timeText.split('/');
     if (parts.length > 1) {
       return parts[0].trim();
@@ -489,65 +517,83 @@ struct MeluneCard {
         .alignItems(HorizontalAlign.Start)
         .padding({ left: 11, right: 13, bottom: 10 })
       } else if (this.dimension === 3) {
-        // 2*4：横向卡，左侧文字 + 右侧三键；再补一层左深右浅的横向压暗
+        // 2*4（横向、只有两行高）：左边一列文字 + 进度，右边三键；
+        // 红心不再塞在「文字和三键之间」，改贴卡片右上角单放一层 ——
+        // 之前心形正好落在两键中间的空档里，看着像第四个播放键。
         this.ScrimSide()
         Row() {
           Column() {
-            Row() {
-              Column() {
-                Text(this.titleStr())
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(TEXT)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%')
-                if (this.artistStr().length > 0) {
-                  Text(this.artistStr())
-                    .fontSize(11)
-                    .fontColor(SUB)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .width('100%')
-                    .margin({ top: 2 })
-                }
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              this.Heart(20)
+            Text(this.titleStr())
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TEXT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .textShadow({ radius: 5, color: '#99000000', offsetX: 0, offsetY: 1 })
+            if (this.artistStr().length > 0) {
+              Text(this.artistStr())
+                .fontSize(11)
+                .fontColor(SUB)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+                .margin({ top: 2 })
+                .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Top)
-
-            if (this.showPause()) {
-              this.Bar(2)
-              Row() {
-                Text(this.curStr()).fontSize(9).fontColor(SUB)
-                Blank()
-                Text(this.totStr()).fontSize(9).fontColor(SUB)
+            if (this.hasTrack()) {
+              // 暂停时也保留进度与时间：卡上一直有「听到哪」，不然暂停一下就整块空了
+              Column() {
+                this.Bar(3)
               }
               .width('100%')
-              .margin({ top: 3 })
+              .margin({ top: 8 })
+              Row() {
+                Text(this.curStr())
+                  .fontSize(9)
+                  .fontColor(SUB)
+                  .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
+                Blank()
+                Text(this.totStr())
+                  .fontSize(9)
+                  .fontColor(SUB)
+                  .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
+              }
+              .width('100%')
+              .margin({ top: 4 })
             }
           }
           .height('100%')
           .alignItems(HorizontalAlign.Start)
           .justifyContent(FlexAlign.Center)
           .layoutWeight(1)
+          // 右侧让出红心热区，文字不会顶到心形下面
+          .padding({ right: 26 })
 
           Row({ space: 14 }) {
-            this.BtnPrev(30, 19)
-            this.BtnPlay(41)
-            this.BtnNext(30, 19)
+            this.BtnPrev(28, 18)
+            this.BtnPlay(38)
+            this.BtnNext(28, 18)
           }
           .alignItems(VerticalAlign.Center)
-          .margin({ left: 8 })
+          .margin({ left: 10 })
         }
         .width('100%')
         .height('100%')
         .alignItems(VerticalAlign.Center)
-        .padding({ left: 15, right: 15, top: 12, bottom: 12 })
+        .padding({ left: 15, right: 15, top: 10, bottom: 10 })
+
+        // 红心单独一层贴右上角。hitTestBehavior Transparent：
+        // 心形自己可点，这层空出来的区域不会挡住底下的三键与整卡点击。
+        Row() {
+          Blank()
+          this.Heart(19)
+        }
+        .width('100%')
+        .height('100%')
+        .alignItems(VerticalAlign.Top)
+        .padding({ right: 11, top: 9 })
+        .hitTestBehavior(HitTestMode.Transparent)
       } else {
         // 4*4：大卡。收藏在右上角，底部依次是歌名、艺人、当前歌词、进度、三键
         Column() {
@@ -566,6 +612,7 @@ struct MeluneCard {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
+            .textShadow({ radius: 6, color: '#99000000', offsetX: 0, offsetY: 1 })
           Text(this.artistStr().length > 0 ? this.artistStr() : '弥音 · MELUNE')
             .fontSize(12)
             .fontColor(SUB)
@@ -573,6 +620,7 @@ struct MeluneCard {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
             .margin({ top: 3 })
+            .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
           Text(this.lyric.length > 0 ? this.lyric : ' ')
             .fontSize(12)
             .fontColor(LYRIC)
@@ -580,12 +628,23 @@ struct MeluneCard {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
             .margin({ top: 7 })
+            .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
 
-          this.Bar(3)
+          Column() {
+            this.Bar(3)
+          }
+          .width('100%')
+          .margin({ top: 9 })
           Row() {
-            Text(this.curStr()).fontSize(10).fontColor(SUB)
+            Text(this.curStr())
+              .fontSize(10)
+              .fontColor(SUB)
+              .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
             Blank()
-            Text(this.totStr()).fontSize(10).fontColor(SUB)
+            Text(this.totStr())
+              .fontSize(10)
+              .fontColor(SUB)
+              .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
           }
           .width('100%')
           .margin({ top: 5 })

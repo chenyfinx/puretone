@@ -28,6 +28,10 @@ class KrcLyricsView extends StatefulWidget {
     this.onTapBlank,
     this.bottomPadding = 220,
     this.horizontalPadding = 26,
+    this.lightSurface = false,
+    this.fontSizeOverride,
+    this.disableBlur = false,
+    this.forceCenterAlign,
   });
 
   final ValueChanged<int> onSeekMs;
@@ -35,10 +39,22 @@ class KrcLyricsView extends StatefulWidget {
   final VoidCallback? onTapBlank;
   final double bottomPadding;
   final double horizontalPadding;
+  final bool lightSurface;
+  final double? fontSizeOverride;
+  final bool disableBlur;
+  final bool? forceCenterAlign;
 
-  /// Progressive Apple Music cinematic depth-of-field blur curve (`1.5σ -> 5.2σ`).
-  static double depthBlurSigmaForDistance(int dist, double dpr) =>
-      _KrcLyricsViewState.depthBlurSigmaForDistance(dist, dpr);
+  /// Anti-mosaic Apple Music optical depth-of-field curve (`gentle <= 1.55σ`, `cinema <= 2.25σ`, `off == 0.0`).
+  static double depthBlurSigmaForDistance(
+    int dist,
+    double dpr, {
+    String strength = 'gentle',
+  }) =>
+      _KrcLyricsViewState.depthBlurSigmaForDistance(
+        dist,
+        dpr,
+        strength: strength,
+      );
 
   @override
   State<KrcLyricsView> createState() => _KrcLyricsViewState();
@@ -115,7 +131,8 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
   void _refreshCachedLines(MeluneAppState app) {
     final song = app.currentSong;
     final trackId = song?.id ?? '';
-    final sig = '${trackId}_${app.lyrics.lines.length}_${app.lyrics.sourceLabel}_${app.hideCreditsLines}';
+    final sig =
+        '${trackId}_${identityHashCode(app.lyrics)}_${app.lyrics.lines.length}_${app.lyrics.sourceLabel}_${app.hideCreditsLines}_${app.amllLyricPurify}';
 
     if (trackId != _lastTrackId) {
       _lastTrackId = trackId;
@@ -127,19 +144,22 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
     if (sig != _cachedLinesSignature) {
       _cachedLinesSignature = sig;
       final raw = app.lyrics.lines;
-      if (!app.hideCreditsLines || raw.length <= 5) {
+      if ((!app.hideCreditsLines && !app.amllLyricPurify) || raw.length <= 5) {
         _cachedLines = raw;
       } else {
-        final titleLow = (song?.title ?? '').trim().toLowerCase();
         final filtered = <LyricLine>[];
         for (var i = 0; i < raw.length; i++) {
           final t = raw[i].text.trim();
           if (t.isEmpty) continue;
-          if (_creditsRe.hasMatch(t)) continue;
-          if (i <= 2 &&
-              titleLow.isNotEmpty &&
-              t.toLowerCase().contains(titleLow) &&
-              t.contains(' - ')) {
+          if (_creditsRe.hasMatch(t) ||
+              KrcParser.isCreditOrIntroLine(
+                t,
+                index: i,
+                total: raw.length,
+                startMs: raw[i].startMs,
+                trackTitle: song?.title,
+                trackArtist: song?.artist,
+              )) {
             continue;
           }
           filtered.add(raw[i]);
@@ -252,16 +272,29 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
     }
   }
 
-  /// Progressive Apple Music cinematic depth-of-field blur curve (`1.5σ -> 5.2σ`).
-  static double depthBlurSigmaForDistance(int dist, double dpr) {
-    if (dist <= 0) return 0.0;
-    final base = switch (dist) {
-      1 => 1.5,
-      2 => 2.8,
-      3 => 4.0,
-      _ => 5.2,
-    };
-    final dprFactor = dpr >= 3.5 ? 0.90 : 1.0;
+  /// Anti-mosaic Apple Music optical depth-of-field blur curve:
+  /// Caps gentle optical blur at `1.55σ` (eliminating Skia/Impeller mip-downsample CJK mosaic blocks!)
+  /// while supporting `'off'` (`0.0σ`) and `'cinema'` (`2.25σ` max).
+  static double depthBlurSigmaForDistance(
+    int dist,
+    double dpr, {
+    String strength = 'gentle',
+  }) {
+    if (dist <= 0 || strength == 'off') return 0.0;
+    final base = strength == 'cinema'
+        ? switch (dist) {
+            1 => 0.75,
+            2 => 1.35,
+            3 => 1.85,
+            _ => 2.25,
+          }
+        : switch (dist) {
+            1 => 0.45,
+            2 => 0.90,
+            3 => 1.25,
+            _ => 1.55,
+          };
+    final dprFactor = dpr >= 3.5 ? 0.92 : 1.0;
     return base * dprFactor;
   }
 
@@ -477,13 +510,15 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
       return GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTapBlank,
-        child: const Center(
+        child: Center(
           child: Text(
             '纯音乐 · 请尽情聆听',
             style: TextStyle(
               fontSize: 17,
               fontWeight: FontWeight.w600,
-              color: Color(0xA6FFFFFF),
+              color: widget.lightSurface
+                  ? const Color(0x88141722)
+                  : const Color(0xA6FFFFFF),
             ),
           ),
         ),
@@ -493,16 +528,25 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
     final activeIdx = _activeIdx >= 0
         ? _activeIdx.clamp(0, lines.length - 1)
         : KrcParser.findActiveLineIndex(lines, _posMsNotifier.value);
-    final fontSize = 25.0 * app.lyricFontScale;
+    final fontSize = (widget.fontSizeOverride ?? 25.0) * app.lyricFontScale;
     final karaokeEnabled = app.lyricRenderMode != 'line';
     final fontFamily = _resolvedFontFamily(app.lyricFontFamily);
-    final highlightColor = _resolvedHighlightColor(context, app);
+    final rawHighlight = _resolvedHighlightColor(context, app);
+    final highlightColor = widget.lightSurface &&
+            rawHighlight.toARGB32() == 0xFFFFFFFF
+        ? const Color(0xFF0E111A)
+        : rawHighlight;
+    final inactiveInk =
+        widget.lightSurface ? const Color(0xFF141722) : const Color(0xFFFFFFFF);
     final vPad = _verticalLinePad(app);
-    final isCentered = app.lyricAlignment == 'center';
+    final isCentered = widget.forceCenterAlign ?? (app.lyricAlignment == 'center');
     final crossAlign = isCentered ? CrossAxisAlignment.center : CrossAxisAlignment.start;
     final textAlign = isCentered ? TextAlign.center : TextAlign.left;
     final scaleAlign = isCentered ? Alignment.center : Alignment.centerLeft;
-    final allowBlur = app.lyricBlurEnabled && !app.lowEndGpuGuard;
+    final allowBlur = !widget.disableBlur &&
+        app.lyricBlurEnabled &&
+        app.lyricBlurStrength != 'off' &&
+        !app.lowEndGpuGuard;
 
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
@@ -575,7 +619,11 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                           ? (0.58 - (dist - 1) * 0.075).clamp(0.30, 0.58)
                           : (0.28 - (dist - 4) * 0.02).clamp(0.18, 0.28));
               final baseBlur = (!isActive && !isIntroLead && allowBlur)
-                  ? depthBlurSigmaForDistance(dist, dpr)
+                  ? depthBlurSigmaForDistance(
+                      dist,
+                      dpr,
+                      strength: app.lyricBlurStrength,
+                    )
                   : 0.0;
               final key = _lineKeys.putIfAbsent(idx, GlobalKey.new);
 
@@ -591,6 +639,9 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                         fontSize: fontSize,
                         fontFamily: fontFamily,
                         highlightColor: highlightColor,
+                        unplayedColor: widget.lightSurface
+                            ? const Color(0x55141722)
+                            : const Color(0x6BFFFFFF),
                         centered: isCentered,
                       ),
                     )
@@ -604,8 +655,8 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                         letterSpacing: -0.35,
                         fontWeight: FontWeight.w800,
                         fontFamily: fontFamily,
-                        color: isActive ? highlightColor : const Color(0xFFFFFFFF),
-                        shadows: isActive
+                        color: isActive ? highlightColor : inactiveInk,
+                        shadows: isActive && !widget.lightSurface
                             ? [
                                 Shadow(
                                   color: highlightColor.withValues(alpha: 0.30),
@@ -625,7 +676,9 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                         height: 1.28,
                         fontWeight: FontWeight.w600,
                         fontFamily: fontFamily,
-                        color: Color.fromRGBO(255, 255, 255, isActive ? 0.78 : 0.72),
+                        color: widget.lightSurface
+                            ? Color.fromRGBO(20, 23, 34, isActive ? 0.72 : 0.62)
+                            : Color.fromRGBO(255, 255, 255, isActive ? 0.78 : 0.72),
                       ),
                     ),
                   ],
@@ -639,7 +692,9 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                         height: 1.30,
                         fontWeight: FontWeight.w600,
                         fontFamily: fontFamily,
-                        color: Color.fromRGBO(255, 255, 255, isActive ? 0.88 : 0.80),
+                        color: widget.lightSurface
+                            ? Color.fromRGBO(20, 23, 34, isActive ? 0.84 : 0.72)
+                            : Color.fromRGBO(255, 255, 255, isActive ? 0.88 : 0.80),
                       ),
                     ),
                   ],
@@ -669,14 +724,20 @@ class _KrcLyricsViewState extends State<KrcLyricsView>
                             ? baseOpacity
                             : lerpDouble(baseOpacity, 0.82, browseT)!;
                         final sigma = baseBlur * (1.0 - browseT);
-                        final content = sigma > 0.08
+                        final content = sigma > 0.06
                             ? ImageFiltered(
                                 imageFilter: ImageFilter.blur(
                                   sigmaX: sigma,
                                   sigmaY: sigma,
                                   tileMode: TileMode.decal,
                                 ),
-                                child: child,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 2,
+                                    vertical: 1.5,
+                                  ),
+                                  child: child,
+                                ),
                               )
                             : child!;
                         return Opacity(
@@ -709,6 +770,7 @@ class _KaraokeWordWrap extends StatelessWidget {
     required this.posMs,
     required this.fontSize,
     required this.highlightColor,
+    required this.unplayedColor,
     required this.centered,
     this.fontFamily,
   });
@@ -717,6 +779,7 @@ class _KaraokeWordWrap extends StatelessWidget {
   final int posMs;
   final double fontSize;
   final Color highlightColor;
+  final Color unplayedColor;
   final bool centered;
   final String? fontFamily;
 
@@ -744,7 +807,7 @@ class _KaraokeWordWrap extends StatelessWidget {
         : ((posMs - w.startMs) / dur).clamp(0.0, 1.0);
 
     if (ratio <= 0.001) {
-      return Text(w.text, style: style.copyWith(color: const Color(0x6BFFFFFF)));
+      return Text(w.text, style: style.copyWith(color: unplayedColor));
     }
     if (ratio >= 0.999) {
       return Text(
@@ -752,7 +815,7 @@ class _KaraokeWordWrap extends StatelessWidget {
         style: style.copyWith(
           color: highlightColor,
           shadows: [
-            Shadow(color: highlightColor.withValues(alpha: 0.34), blurRadius: 14),
+            Shadow(color: highlightColor.withValues(alpha: 0.24), blurRadius: 12),
           ],
         ),
       );
@@ -764,7 +827,7 @@ class _KaraokeWordWrap extends StatelessWidget {
           (ratio - 0.08).clamp(0.0, 1.0),
           (ratio + 0.08).clamp(0.0, 1.0),
         ],
-        colors: [highlightColor, const Color(0x6BFFFFFF)],
+        colors: [highlightColor, unplayedColor],
       ).createShader(bounds),
       blendMode: BlendMode.srcIn,
       child: Text(w.text, style: style.copyWith(color: highlightColor)),

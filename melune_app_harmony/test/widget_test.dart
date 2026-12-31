@@ -16,8 +16,21 @@ import 'package:melune_v3/ui/shell/desktop_shell.dart';
 import 'package:melune_v3/ui/shell/melune_shell.dart';
 import 'package:melune_v3/ui/widgets/plugin_panel_renderer.dart';
 import 'package:prism_ui/prism_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    final pd = TestWidgetsFlutterBinding.instance.platformDispatcher;
+    pd.localeTestValue = const Locale('zh', 'CN');
+    pd.localesTestValue = const [Locale('zh', 'CN')];
+  });
+  tearDown(() {
+    final pd = TestWidgetsFlutterBinding.instance.platformDispatcher;
+    pd.clearLocaleTestValue();
+    pd.clearLocalesTestValue();
+  });
+
   testWidgets(
     'MELUNE v3.0 Mobile GooSurface Dock, Home, Discover, Library & Search morph cleanly',
     (tester) async {
@@ -60,7 +73,7 @@ void main() {
       await tester.pumpWidget(
         const MeluneV3App(
           autoInitialize: false,
-          forcedEdition: MeluneEdition.desktop,
+          forcedEdition: MeluneEdition.tablet,
         ),
       );
       await tester.pump();
@@ -69,7 +82,7 @@ void main() {
       expect(find.text('主页'), findsWidgets);
       expect(find.text('发现'), findsWidgets);
       expect(find.text('资料库'), findsWidgets);
-      expect(find.text('弥音接力 2.0'), findsWidgets);
+      expect(find.text('弥音接力'), findsWidgets);
     },
   );
 
@@ -113,7 +126,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
 
       expect(find.text('驾驶歌词'), findsWidgets);
-      expect(find.text('漫游'), findsWidgets);
+      expect(find.text('漫游电台'), findsWidgets);
       expect(find.text('资料库'), findsWidgets);
       expect(find.text('顺序'), findsWidgets);
     },
@@ -133,7 +146,7 @@ void main() {
         desktopOs: false,
         hintOverride: 'mobile',
       );
-      expect(tabletEdition, MeluneEdition.desktop);
+      expect(tabletEdition, MeluneEdition.tablet);
       expect(phoneEdition, MeluneEdition.mobile);
 
       tester.view.physicalSize = const Size(1138, 640);
@@ -151,7 +164,7 @@ void main() {
 
       expect(find.byType(MeluneDesktopShell), findsOneWidget);
       expect(find.byType(MeluneShell), findsNothing);
-      expect(find.text('弥音接力 2.0'), findsWidgets);
+      expect(find.text('弥音接力'), findsWidgets);
 
       // Phone Portrait resolves mobile floating dock cleanly
       tester.view.physicalSize = const Size(412, 915);
@@ -221,7 +234,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
-      await tester.tap(find.text('搜索曲库'));
+      await tester.tap(find.text('搜索'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
@@ -448,12 +461,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.byType(ImageFiltered).evaluate().length, greaterThanOrEqualTo(5));
 
-      // Verify Apple Music progressive depth curve (1.5σ -> 5.2σ)
+      // Verify anti-mosaic progressive optical depth curve (gentle: 0.45σ -> 1.55σ)
       expect(KrcLyricsView.depthBlurSigmaForDistance(0, 2.0), 0.0);
-      expect(KrcLyricsView.depthBlurSigmaForDistance(1, 2.0), 1.5);
-      expect(KrcLyricsView.depthBlurSigmaForDistance(2, 2.0), 2.8);
-      expect(KrcLyricsView.depthBlurSigmaForDistance(3, 2.0), 4.0);
-      expect(KrcLyricsView.depthBlurSigmaForDistance(5, 2.0), 5.2);
+      expect(KrcLyricsView.depthBlurSigmaForDistance(1, 2.0), closeTo(0.45, 0.01));
+      expect(KrcLyricsView.depthBlurSigmaForDistance(2, 2.0), closeTo(0.90, 0.01));
+      expect(KrcLyricsView.depthBlurSigmaForDistance(3, 2.0), closeTo(1.25, 0.01));
+      expect(KrcLyricsView.depthBlurSigmaForDistance(5, 2.0), closeTo(1.55, 0.01));
     },
   );
 
@@ -523,9 +536,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('暗涌'), findsOneWidget);
       expect(find.text('下一首'), findsOneWidget);
-      expect(find.text('解灰换源'), findsOneWidget);
+      expect(find.text('解灰换源'), findsNothing);
       expect(find.byType(AppleSquircleBadge), findsWidgets);
       expect(find.text('下载'), findsNothing);
+      expect(find.text('查看制作人信息与曲目档案'), findsNothing);
       expect(find.textContaining('6 源歌词'), findsNothing);
 
       Navigator.of(hostCtx).pop();
@@ -536,7 +550,7 @@ void main() {
       showLyricWorkshopSheet(hostCtx);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 450));
-      expect(find.text('歌词工坊'), findsOneWidget);
+      expect(find.text('歌词工坊'), findsWidgets);
       expect(find.textContaining('多源歌词引擎'), findsNothing);
     },
   );
@@ -551,7 +565,7 @@ void main() {
       await tester.pumpWidget(
         const MeluneV3App(
           autoInitialize: false,
-          forcedEdition: MeluneEdition.desktop,
+          forcedEdition: MeluneEdition.tablet,
         ),
       );
       await tester.pump();
@@ -567,7 +581,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 380));
       expect(find.byType(AppleFrostedPanel), findsOneWidget);
-      expect(find.text('弥音接力 2.0'), findsOneWidget);
+      expect(find.text('弥音接力'), findsOneWidget);
     },
   );
 }

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:melune_v3/models/music_models.dart';
+import 'package:melune_v3/services/i18n/melune_i18n.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/sync/melune_connect_service.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
@@ -42,7 +43,10 @@ class _MeluneShellState extends State<MeluneShell>
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   final ValueNotifier<int> _searchSubmitNonce = ValueNotifier<int>(0);
+  final ValueNotifier<int> _searchBackNonce = ValueNotifier<int>(0);
+  bool _searchHasSubmitted = false;
   bool _pendingFocusSearch = false;
+  DateTime? _lastBackPressedAt;
 
   late final AnimationController _morphCtrl = AnimationController(
     vsync: this,
@@ -54,10 +58,10 @@ class _MeluneShellState extends State<MeluneShell>
     reverseCurve: Curves.easeInOutCubic,
   );
 
-  static const _mainTabs = <({String label, Glyph glyph, IconData icon})>[
-    (label: '主页', glyph: AppleDockGlyphs.home, icon: CupertinoIcons.house_fill),
-    (label: '发现', glyph: AppleDockGlyphs.discover, icon: CupertinoIcons.compass_fill),
-    (label: '资料库', glyph: AppleDockGlyphs.library, icon: CupertinoIcons.music_albums_fill),
+  static const _mainTabs = <({String key, String label, Glyph glyph, IconData icon})>[
+    (key: 'nav.home', label: '主页', glyph: AppleDockGlyphs.home, icon: CupertinoIcons.house_fill),
+    (key: 'nav.discover', label: '发现', glyph: AppleDockGlyphs.discover, icon: CupertinoIcons.compass_fill),
+    (key: 'nav.library', label: '资料库', glyph: AppleDockGlyphs.library, icon: CupertinoIcons.music_albums_fill),
   ];
 
   bool _hostWired = false;
@@ -132,6 +136,7 @@ class _MeluneShellState extends State<MeluneShell>
     _searchController.dispose();
     _searchFocusNode.dispose();
     _searchSubmitNonce.dispose();
+    _searchBackNonce.dispose();
     _morphCtrl.dispose();
     super.dispose();
   }
@@ -182,9 +187,35 @@ class _MeluneShellState extends State<MeluneShell>
         isSearchActive ? math.max(24.0, bottomSafe + 16) : baseDockBottom + dockHeight + (hasSong ? 78.0 : 22.0);
 
     return PopScope(
-      canPop: !isSearchActive,
+      canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && isSearchActive) _exitSearch();
+        if (didPop) return;
+        if (isSearchActive) {
+          if (_searchHasSubmitted) {
+            _searchBackNonce.value++;
+          } else {
+            _exitSearch();
+          }
+          return;
+        }
+        if (_tabIndex != 0) {
+          _selectTab(0);
+          return;
+        }
+        // Double-back moves task to background WITHOUT destroying MainActivity/FlutterEngine
+        // so MiniPlayer NEVER vanishes and reopen NEVER flashes splash screen (Fixes #138)!
+        final now = DateTime.now();
+        if (_lastBackPressedAt != null &&
+            now.difference(_lastBackPressedAt!) < const Duration(milliseconds: 2200)) {
+          _lastBackPressedAt = null;
+          unawaited(app.persistPlaybackSessionNow());
+          unawaited(MeluneNativeSystem.instance.moveTaskToBack());
+        } else {
+          _lastBackPressedAt = now;
+          app.showToast(
+            app.isPlaying ? '再按一次返回桌面（后台继续播放）' : '再按一次返回桌面',
+          );
+        }
       },
       child: Surface(
         color: ApplePalette.canvas(context),
@@ -255,6 +286,12 @@ class _MeluneShellState extends State<MeluneShell>
                           externalController: _searchController,
                           externalFocusNode: _searchFocusNode,
                           submitNonce: _searchSubmitNonce,
+                          backRequestNonce: _searchBackNonce,
+                          onSubmittedChanged: (sub) {
+                            if (_searchHasSubmitted != sub) {
+                              _searchHasSubmitted = sub;
+                            }
+                          },
                           embeddedBottomBar: false,
                           onBack: _exitSearch,
                           expandProgress: _morphCurve,
@@ -342,7 +379,7 @@ class _MeluneShellState extends State<MeluneShell>
                                         for (final tab in _mainTabs)
                                           NavigationDockDestination(
                                             glyph: tab.glyph,
-                                            label: tab.label,
+                                            label: context.tr(tab.key, tab.label),
                                           ),
                                       ],
                                       selectedIndex: _lastMainTab,
@@ -571,7 +608,7 @@ class _MeluneShellState extends State<MeluneShell>
                           ),
                           const SizedBox(height: 1.5),
                           Text(
-                            _mainTabs[i].label,
+                            context.tr(_mainTabs[i].key, _mainTabs[i].label),
                             maxLines: 1,
                             overflow: TextOverflow.clip,
                             style: TextStyle(
