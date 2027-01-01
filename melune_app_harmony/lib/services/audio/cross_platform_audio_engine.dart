@@ -2,95 +2,33 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:media_kit/media_kit.dart';
 
-/// Cross-Platform High-Resolution Audio Engine (`media_kit` / libmpv) for Windows, macOS, Linux & iOS.
-/// Android continues exclusively on Kotlin Media3 (USB DAC / Convolver / SuperLyric) with 0 KB added bloat!
+/// 弥音 3.0 鸿蒙移植层的音频引擎占位实现。
+///
+/// 历史上这里接的是 `media_kit`（libmpv），只服务 Windows / macOS / Linux / iOS 桌面端。
+/// 本工程只出 HarmonyOS（`com.melune.player.v3`），实际播放全部走 ArkTS `AVPlayer` 桥
+/// （`NativePlayerBridge` / `MelunePlayerChannel`），因此 `media_kit` 依赖与其 hls.js 资源
+/// 属于纯冗余：去掉后 HAP 里省下 ~0.4MB 资源与一部分 AOT 代码，行为与改动前完全一致
+/// （改动前 `isActivePlatform` 在 ohos 上同样是 false，所有调用都是空转）。
+///
+/// 保留同名同签名的 API，避免牵连 `main.dart` 与 `native_bridges.dart` 的调用点。
 class CrossPlatformAudioEngine {
   CrossPlatformAudioEngine._();
   static final CrossPlatformAudioEngine instance = CrossPlatformAudioEngine._();
 
-  /// HarmonyOS (OpenHarmony) uses the ArkTS AVPlayer bridge exactly like Android's Media3 service,
-  /// never libmpv. media_kit has no ohos backend, so it must stay disabled here.
   static bool get isOhosPlatform => !kIsWeb && Platform.operatingSystem == 'ohos';
 
-  static bool get isActivePlatform => !kIsWeb && !Platform.isAndroid && !isOhosPlatform;
+  /// 本工程不再内置 libmpv 后端，恒为 false：鸿蒙走 ArkTS AVPlayer 桥。
+  static bool get isActivePlatform => false;
 
-  static bool _initialized = false;
-  Player? _player;
-  int _activeTrackSeq = 0;
-  int _lastDurationMs = 0;
-  bool _isPlaying = false;
-  bool _repeatOne = false;
+  static void ensureInitialized() {
+    // no-op：鸿蒙音频链路由原生 AVPlayer 负责。
+  }
 
   final StreamController<Map<String, dynamic>> _eventsCtrl =
       StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<Map<String, dynamic>> get events => _eventsCtrl.stream;
-
-  static void ensureInitialized() {
-    if (!isActivePlatform || _initialized) return;
-    _initialized = true;
-    try {
-      MediaKit.ensureInitialized();
-    } catch (e) {
-      debugPrint('[CrossPlatformAudioEngine] MediaKit init skipped: $e');
-    }
-  }
-
-  Player? _ensurePlayer() {
-    if (!isActivePlatform) return null;
-    ensureInitialized();
-    if (_player != null) return _player;
-    try {
-      final p = Player();
-      _player = p;
-      p.stream.position.listen((pos) {
-        _eventsCtrl.add({
-          'type': 'timeUpdate',
-          'trackSeq': _activeTrackSeq,
-          'currentTimeMs': pos.inMilliseconds,
-          'durationMs': _lastDurationMs,
-          'isPlaying': _isPlaying,
-        });
-      });
-      p.stream.duration.listen((dur) {
-        if (dur.inMilliseconds > 0) {
-          _lastDurationMs = dur.inMilliseconds;
-        }
-      });
-      p.stream.playing.listen((playing) {
-        _isPlaying = playing;
-        _eventsCtrl.add({
-          'type': 'stateChange',
-          'trackSeq': _activeTrackSeq,
-          'isPlaying': playing,
-          'ended': false,
-        });
-      });
-      p.stream.completed.listen((completed) {
-        if (!completed) return;
-        if (_repeatOne) {
-          unawaited(p.seek(Duration.zero).then((_) => p.play()));
-          return;
-        }
-        _isPlaying = false;
-        _eventsCtrl.add({
-          'type': 'stateChange',
-          'trackSeq': _activeTrackSeq,
-          'isPlaying': false,
-          'ended': true,
-        });
-      });
-      p.stream.error.listen((err) {
-        debugPrint('[CrossPlatformAudioEngine] playback error: $err');
-      });
-      return p;
-    } catch (e) {
-      debugPrint('[CrossPlatformAudioEngine] create Player failed: $e');
-      return null;
-    }
-  }
 
   Future<bool> loadAndPlay({
     required String url,
@@ -99,46 +37,15 @@ class CrossPlatformAudioEngine {
     bool autoPlay = true,
     Map<String, String>? headers,
   }) async {
-    final p = _ensurePlayer();
-    if (p == null) return false;
-    _activeTrackSeq = trackSeq;
-    _lastDurationMs = 0;
-    try {
-      await p.open(
-        Media(url, httpHeaders: headers),
-        play: autoPlay,
-      );
-      if (startPositionMs > 500) {
-        await p.seek(Duration(milliseconds: startPositionMs));
-      }
-      return true;
-    } catch (e) {
-      debugPrint('[CrossPlatformAudioEngine] loadAndPlay failed: $e');
-      return false;
-    }
+    debugPrint('[CrossPlatformAudioEngine] inactive on this platform, skip: $url');
+    return false;
   }
 
-  Future<void> play() async => _player?.play();
-  Future<void> pause() async => _player?.pause();
-  Future<void> stop() async => _player?.stop();
-
-  Future<void> seekTo(int positionMs) async {
-    await _player?.seek(Duration(milliseconds: positionMs.clamp(0, 1 << 30)));
-  }
-
-  Future<void> setVolume(double volume) async {
-    await _player?.setVolume((volume.clamp(0.0, 1.0)) * 100.0);
-  }
-
-  Future<void> setSpeed(double speed) async {
-    await _player?.setRate(speed.clamp(0.5, 2.0));
-  }
-
-  Future<void> setRepeatOne(bool enabled) async {
-    _repeatOne = enabled;
-    await _player?.setPlaylistMode(
-      enabled ? PlaylistMode.single : PlaylistMode.none,
-    );
-  }
+  Future<void> play() async {}
+  Future<void> pause() async {}
+  Future<void> stop() async {}
+  Future<void> seekTo(int positionMs) async {}
+  Future<void> setVolume(double volume) async {}
+  Future<void> setSpeed(double speed) async {}
+  Future<void> setRepeatOne(bool enabled) async {}
 }
-

@@ -1,7 +1,7 @@
 name: melune_v3
 description: "弥音 · MELUNE — Apple Music Liquid Glass Native Music Client"
 publish_to: 'none'
-version: 3.0.0-beta8+354
+version: 3.0.0-beta8+355
 
 environment:
   sdk: ^3.10.0
@@ -21,7 +21,6 @@ dependencies:
   path_provider_ohos: ^2.2.1
   cached_network_image: ^3.4.1
   qr: ^3.0.2
-  media_kit: ^1.1.11
 
 dev_dependencies:
   flutter_test:
