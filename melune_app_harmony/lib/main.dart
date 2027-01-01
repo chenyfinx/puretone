@@ -24,6 +24,7 @@ import 'package:melune_v3/ui/shell/desktop_shell.dart';
 import 'package:melune_v3/ui/shell/melune_shell.dart';
 import 'package:melune_v3/ui/shell/tv_shell.dart';
 import 'package:melune_v3/ui/widgets/melune_widgets.dart';
+import 'package:melune_v3/ui/widgets/startup_modals.dart';
 import 'package:prism_ui/prism_ui.dart';
 
 void main() {
@@ -487,6 +488,17 @@ class _MeluneV3AppState extends State<MeluneV3App> {
                       ),
                     ),
                   ),
+                // 启动守卫（合规声明 / 忽略更新）：压在品牌启动页下面，
+                // 只有启动页淡出（_splashMounted=false）后才允许弹，避免盖住启动动画。
+                Positioned.fill(
+                  child: IgnorePointer(
+                    ignoring: _splashVisible || _splashMounted,
+                    child: MeluneStartupGuards(
+                      active: !_splashVisible && !_splashMounted,
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
               ],
             ),
             ),

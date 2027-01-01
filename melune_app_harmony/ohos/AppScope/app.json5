@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "com.melune.player",
     "vendor": "melune",
-    "versionCode": 3000168,
+    "versionCode": 3000170,
     "versionName": "3.0.0-beta8",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

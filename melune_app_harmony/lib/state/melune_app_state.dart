@@ -321,6 +321,14 @@ class MeluneAppState extends ChangeNotifier {
   String desktopLyricsSize = 'medium'; // 'small' | 'medium' | 'large'
   String desktopLyricsColor = 'dynamic'; // 'dynamic' | 'white' | 'gold' | 'cyan'
 
+  // ==================== STARTUP GUARDS（合规声明 / 忽略更新） ====================
+  /// 已确认过的合规声明版本号；空 = 从未确认，启动守卫会弹阻断式声明。
+  String complianceAcceptedVersion = '';
+  /// 用户点「忽略此版本」的更新版本号（上游同字段，鸿蒙线当前 OTA 关闭，仅落盘备用）。
+  String ignoredUpdateVersion = '';
+  /// prefs 是否已解析完成：启动守卫必须等它为 true 再判断，避免冷启直接闪一下弹窗。
+  bool prefsHydrated = false;
+
   // ==================== MULTI-ACCOUNT ====================
   bool authHydrated = false;
   List<AccountProfile> accounts = [];
@@ -1039,6 +1047,26 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 用户点了「我已阅读并同意」：把版本号落盘，之后同一版本不再弹。
+  Future<void> acceptComplianceDisclaimer(String version) async {
+    final clean = version
+        .trim()
+        .replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+    complianceAcceptedVersion = clean;
+    notifyListeners();
+    await _savePref((p) async => p.setString('v3.complianceAcceptedVersion', clean));
+  }
+
+  /// 「忽略此版本」：记录后启动静默检查不再提示该版本。
+  Future<void> ignoreUpdateVersion(String version) async {
+    final clean = version
+        .trim()
+        .replaceFirst(RegExp(r'^v', caseSensitive: false), '');
+    ignoredUpdateVersion = clean;
+    notifyListeners();
+    await _savePref((p) async => p.setString('v3.ignoredUpdateVersion', clean));
+  }
+
   Future<void> initialize() async {
     // 首页快照（56KB）是 prefs 之外的文件：在 prefs 解析的同时并行读，别串行相加
     final snapshotFuture = _readStartupBlob(_kBlobHomeSnapshot, _kHomeSnapshot);
@@ -1241,6 +1269,9 @@ class MeluneAppState extends ChangeNotifier {
       updateMirrorMode = prefs.getString('v3.updateMirrorMode') ?? 'auto';
       autoCheckUpdate = prefs.getBool('v3.autoCheckUpdate') ?? true;
       customUpdateMirror = prefs.getString('v3.customUpdateMirror') ?? '';
+      complianceAcceptedVersion =
+          prefs.getString('v3.complianceAcceptedVersion') ?? '';
+      ignoredUpdateVersion = prefs.getString('v3.ignoredUpdateVersion') ?? '';
       appLanguage = prefs.getString('v3.appLanguage') ?? 'system';
       deviceFormFactor = prefs.getString('v3.deviceFormFactor') ?? 'auto';
       playbackSpeed = prefs.getDouble('v3.playbackSpeed') ?? 1.0;
@@ -1491,6 +1522,7 @@ class MeluneAppState extends ChangeNotifier {
     } catch (_) {}
     hydrateCovers();
     authHydrated = true;
+    prefsHydrated = true;
     notifyListeners();
     final cachedFavs = _playlistTrackCache[favoriteCacheKey]?.songs;
     if (queue.isNotEmpty || (cachedFavs != null && cachedFavs.isNotEmpty)) {
