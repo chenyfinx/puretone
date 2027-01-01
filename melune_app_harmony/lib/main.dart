@@ -13,6 +13,7 @@ import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/kugou/kugou_api.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
 import 'package:melune_v3/services/storage/boot_probe.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
 import 'package:melune_v3/ui/pc/pc_prism_theme.dart';
@@ -28,6 +29,10 @@ void main() {
   MeluneBootProbe.mark('dart_main');
   WidgetsFlutterBinding.ensureInitialized();
   CrossPlatformAudioEngine.ensureInitialized();
+  // 冷启预热：prefs 在鸿蒙是一整份 XML，解析是原生线程上的活。原来它排在
+  // 首帧之后的 initialize() 里，首帧白白等一次整份解析。这里先把它踢起来，
+  // 和首帧构建并行；后面 initialize() 里再 await 到的就是同一个已完成/进行中的 Future。
+  unawaited(SharedPreferences.getInstance());
 
 
   FlutterError.onError = (details) {

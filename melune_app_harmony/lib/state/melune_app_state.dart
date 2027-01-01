@@ -1040,10 +1040,12 @@ class MeluneAppState extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
+    // 首页快照（56KB）是 prefs 之外的文件：在 prefs 解析的同时并行读，别串行相加
+    final snapshotFuture = _readStartupBlob(_kBlobHomeSnapshot, _kHomeSnapshot);
     await _loadPersisted();
     MeluneBootProbe.mark('prefs_loaded');
     // 冷启先用上次落盘的首页/榜单/歌单快照把首屏填满，再让网络数据覆盖回来。
-    _restoreHomeSnapshotIfEmpty();
+    await _restoreHomeSnapshotIfEmpty(snapshotFuture);
     MeluneBootProbe.mark('snapshot_restored');
     // 首页/发现页的网络请求必须最早发出：以前它们排在 `_restoreSpatialChoice()`
     // （最多 3s 的原生往返）后面，等于冷启白等最多 3 秒才开始拉榜单和新歌，
@@ -1434,35 +1436,27 @@ class MeluneAppState extends ChangeNotifier {
           songPlayCounts = decoded.map((k, v) => MapEntry(k.toString(), (v as num).toInt()));
         }
       }
-      final rawMeta = prefs.getString('v3.stats.songMeta');
-      if (rawMeta != null) {
-        final decoded = jsonDecode(rawMeta);
-        if (decoded is Map) {
-          songArchiveMeta = decoded.map(
-            (k, v) => MapEntry(k.toString(), Song.fromJson(Map<String, dynamic>.from(v as Map))),
-          );
-        }
+      final rawMeta = await _readStartupBlob(_kBlobSongMeta, 'v3.stats.songMeta', prefs: prefs);
+      if (rawMeta is Map) {
+        songArchiveMeta = rawMeta.map(
+          (k, v) => MapEntry(k.toString(), Song.fromJson(Map<String, dynamic>.from(v as Map))),
+        );
       }
 
-      final rawRecent = prefs.getString('v3.recentPlays');
-      if (rawRecent != null) {
-        final list = jsonDecode(rawRecent);
-        if (list is List) {
-          recentPlays = list
-              .whereType<Map>()
-              .map((m) => Song.fromJson(Map<String, dynamic>.from(m)))
-              .toList();
-        }
+      final rawRecent = await _readStartupBlob(_kBlobRecentPlays, 'v3.recentPlays', prefs: prefs);
+      if (rawRecent is List) {
+        recentPlays = rawRecent
+            .whereType<Map>()
+            .map((m) => Song.fromJson(Map<String, dynamic>.from(m)))
+            .toList();
       }
 
       final rawSearch = prefs.getStringList('v3.searchHistory');
       if (rawSearch != null) searchHistory = rawSearch;
 
       // Restore last playback queue, current song & position so MiniPlayer NEVER vanishes on reopen!
-      final rawQueue = prefs.getString('v3.playback.queue');
-      if (rawQueue != null && rawQueue.isNotEmpty) {
-        final decoded = jsonDecode(rawQueue);
-        if (decoded is List && decoded.isNotEmpty) {
+      final decoded = await _readStartupBlob(_kBlobQueue, 'v3.playback.queue', prefs: prefs);
+      if (decoded is List && decoded.isNotEmpty) {
           final restored = decoded
               .whereType<Map>()
               .map((m) => Song.fromJson(Map<String, dynamic>.from(m)))
@@ -1493,7 +1487,6 @@ class MeluneAppState extends ChangeNotifier {
               ),
             );
           }
-        }
       }
     } catch (_) {}
     hydrateCovers();
@@ -1556,16 +1549,26 @@ class MeluneAppState extends ChangeNotifier {
   /// Persists the current playback session immediately (called on pause, track change, lifecycle pause).
   Future<void> persistPlaybackSessionNow() async {
     _lastSessionPersistAtMs = DateTime.now().millisecondsSinceEpoch;
-    await _savePref((p) async {
-      if (queue.isEmpty || currentSong == null) {
+    if (queue.isEmpty || currentSong == null) {
+      unawaited(AtomicFileStore.instance.deleteFile(_kBlobQueue));
+      await _savePref((p) async {
         await p.remove('v3.playback.queue');
         await p.remove('v3.playback.index');
         await p.remove('v3.playback.posMs');
-        return;
-      }
-      final capQueue = queue.length > 200 ? queue.take(200).toList() : queue;
-      final safeIdx = currentIndex.clamp(0, capQueue.length - 1);
-      await p.setString('v3.playback.queue', jsonEncode(capQueue.map((s) => s.toJson()).toList()));
+      });
+      return;
+    }
+    final capQueue = queue.length > 200 ? queue.take(200).toList() : queue;
+    final safeIdx = currentIndex.clamp(0, capQueue.length - 1);
+    // 队列（17KB+）落文件：它不是设置，放 prefs 里会把整份 XML 撑到百 KB
+    unawaited(
+      AtomicFileStore.instance.writeJsonAtomic(
+        _kBlobQueue,
+        capQueue.map((s) => s.toJson()).toList(),
+      ),
+    );
+    await _savePref((p) async {
+      await p.remove('v3.playback.queue');
       await p.setInt('v3.playback.index', safeIdx);
       await p.setInt('v3.playback.posMs', interpolatedPositionMs);
       await p.setInt('v3.playback.durMs', effectiveDurationMs);
@@ -2762,7 +2765,7 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
     try {
       await KugouApi.instance.ensureDeviceIdentity();
-      _restoreHomeSnapshotIfEmpty();
+      unawaited(_restoreHomeSnapshotIfEmpty());
       final futures = <Future<void>>[
         KugouApi.instance.getRankList().then((v) {
           if (v.isNotEmpty) rankCharts = v;
@@ -2858,6 +2861,44 @@ class MeluneAppState extends ChangeNotifier {
   // _loadPersisted() 里读回来顶着，网络回来后再用真实数据覆盖。
   static const String _kHomeSnapshot = 'v3.homeSnapshot';
 
+  // ==================== 启动期大块数据（落文件，不进 prefs） ====================
+  // 鸿蒙的 shared_preferences 是「一整份 XML」：112KB 里有 ~100KB 就是首页快照、
+  // 最近播放、播放队列、听歌档案元数据这四坨。冷启要整份解析，等于为了让首屏显示
+  // 快照，先付一遍全部数据的解析成本；而且此后每次存设置都要把 100KB 原样重写一遍。
+  // 这里把它们挪到 AtomicFileStore（原子写 + .bak 兜底），prefs 只剩几十个小键。
+  static const String _kBlobDir = 'cache/startup';
+  static const String _kBlobHomeSnapshot = '$_kBlobDir/home_snapshot.json';
+  static const String _kBlobRecentPlays = '$_kBlobDir/recent_plays.json';
+  static const String _kBlobQueue = '$_kBlobDir/playback_queue.json';
+  static const String _kBlobSongMeta = '$_kBlobDir/song_archive_meta.json';
+
+  /// 读启动期大块数据：先读文件；文件没有（老版本升上来的第一次）才回落到老 prefs 键，
+  /// 读回来后顺手写成文件并删掉 prefs 键，完成一次性迁移。
+  Future<dynamic> _readStartupBlob(
+    String fileKey,
+    String legacyPrefsKey, {
+    SharedPreferences? prefs,
+  }) async {
+    try {
+      final dec = await AtomicFileStore.instance.readJson(fileKey);
+      if (dec != null) return dec;
+    } catch (_) {}
+    final p = prefs ?? _prefsCache;
+    final raw = p?.getString(legacyPrefsKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final dec = jsonDecode(raw);
+      unawaited(
+        AtomicFileStore.instance.writeJsonAtomic(fileKey, dec).then((ok) async {
+          if (ok) await p?.remove(legacyPrefsKey);
+        }),
+      );
+      return dec;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Map<String, dynamic> _playlistToJson(PlaylistSummary p) => {
     'id': p.id,
     'name': p.name,
@@ -2939,20 +2980,34 @@ class MeluneAppState extends ChangeNotifier {
         'playlists': userPlaylists.map(_playlistToJson).toList(),
         'charts': rankCharts.map(_chartToJson).toList(),
       };
-      _savePref((p) => p.setString(_kHomeSnapshot, jsonEncode(data)));
+      unawaited(AtomicFileStore.instance.writeJsonAtomic(_kBlobHomeSnapshot, data));
+      // 老版本那份 56KB 的快照键只清一次，之后不再碰 prefs
+      if (!_legacySnapshotPurged) {
+        _legacySnapshotPurged = true;
+        _savePref((p) => p.remove(_kHomeSnapshot));
+      }
     } catch (e) {
       debugPrint('[melune] save home snapshot failed: $e');
     }
   }
 
+  bool _legacySnapshotPurged = false;
+
   /// 冷启读回快照。快照是别的账号的就丢掉；网络数据已经回来（非空）就不覆盖。
-  void _restoreHomeSnapshotIfEmpty() {
+  ///
+  /// 快照已经从 prefs 挪到文件（56KB），所以这一步是异步的；[preloaded] 是
+  /// `initialize()` 里和 prefs 解析并行踢起来的读文件 Future，直接 await 它就行。
+  Future<void> _restoreHomeSnapshotIfEmpty([Future<dynamic>? preloaded]) async {
     if (_homeSnapshotRestored) return;
     _homeSnapshotRestored = true;
     try {
-      final raw = _prefsGetString(_kHomeSnapshot);
-      if (raw == null || raw.isEmpty) return;
-      final data = jsonDecode(raw);
+      dynamic data = preloaded != null
+          ? await preloaded
+          : await _readStartupBlob(_kBlobHomeSnapshot, _kHomeSnapshot);
+      if (data == null) {
+        // 并行预读发生在 prefs 就绪之前，拿不到老键；这里补一次迁移读
+        data = await _readStartupBlob(_kBlobHomeSnapshot, _kHomeSnapshot);
+      }
       if (data is! Map) return;
       final uid = (data['uid'] ?? '').toString();
       if (uid != (account?.userid ?? '')) {
@@ -3291,8 +3346,23 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 设置页「清理」：启动期大块缓存（首页快照 / 最近播放 / 听歌档案元数据）连同
+  /// 老版本遗留在 prefs 里的同名键一起清掉。播放队列不算缓存，保留。
+  Future<void> purgeStartupCacheBlobs() async {
+    for (final key in const [_kBlobHomeSnapshot, _kBlobRecentPlays, _kBlobSongMeta]) {
+      await AtomicFileStore.instance.deleteFile(key);
+    }
+    await _savePref((p) async {
+      await p.remove(_kHomeSnapshot);
+      await p.remove('v3.recentPlays');
+      await p.remove('v3.stats.songMeta');
+    });
+    _homeSnapshotRestored = false;
+  }
+
   void clearRecentPlays() {
     recentPlays = const [];
+    unawaited(AtomicFileStore.instance.deleteFile(_kBlobRecentPlays));
     _savePref((p) => p.remove('v3.recentPlays'));
     showToast('已清空最近播放记录');
     notifyListeners();
@@ -4518,12 +4588,13 @@ class MeluneAppState extends ChangeNotifier {
         (e) => (e.hash.isNotEmpty ? e.hash.toLowerCase() : e.id) != key,
       ),
     ].take(60).toList();
-    _savePref((p) async {
-      await p.setString(
-        'v3.recentPlays',
-        jsonEncode(recentPlays.take(50).map((e) => e.toJson()).toList()),
-      );
-    });
+    unawaited(
+      AtomicFileStore.instance.writeJsonAtomic(
+        _kBlobRecentPlays,
+        recentPlays.take(50).map((e) => e.toJson()).toList(),
+      ),
+    );
+    _savePref((p) => p.remove('v3.recentPlays'));
   }
 
   /// Accumulates real listened seconds (never adds full track length on 1-second skip!).
@@ -4590,7 +4661,10 @@ class MeluneAppState extends ChangeNotifier {
         final ck = currentSong!.hash.isNotEmpty ? currentSong!.hash.toLowerCase() : currentSong!.id;
         trimmedMeta[ck] = currentSong!.toJson();
       }
-      await p.setString('v3.stats.songMeta', jsonEncode(trimmedMeta));
+      // 档案元数据（8KB+ 歌曲对象）继续落文件，别再把 prefs 撑大
+      unawaited(
+        AtomicFileStore.instance.writeJsonAtomic(_kBlobSongMeta, trimmedMeta),
+      );
     });
   }
 

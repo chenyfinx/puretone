@@ -1664,8 +1664,7 @@ class _SettingsPanelTabState extends State<SettingsPanelTab> {
                     horizontalPadding: 13,
                     fontSize: 12,
                     onTap: () async {
-                      final prefs = await SharedPreferences.getInstance();
-                      await prefs.remove('v3.recentPlays');
+                      await app.purgeStartupCacheBlobs();
                       await _refreshSystemStats();
                       app.showToast('已清理歌单与快照缓存');
                     },
