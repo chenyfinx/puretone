@@ -1039,11 +1039,12 @@ class AppleGlassSheetSurface extends StatelessWidget {
 Future<T?> showCompactSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
+  List<double> detents = const [0.92],
 }) {
   final app = MeluneAppScope.maybeOf(context);
   return showSheet<T>(
     context: context,
-    props: const SheetProps(detents: [0.92]),
+    props: SheetProps(detents: detents),
     builder: (ctx) => app != null
         ? MeluneAppScope(state: app, child: builder(ctx))
         : builder(ctx),

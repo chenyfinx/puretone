@@ -98,7 +98,9 @@ class MeluneNativePlayer {
     String hashHint = '',
     /// 试听片段这类「地址里的音频比曲目短」的情况：用真实音频时长顶掉元数据时长
     int durationOverrideMs = 0,
-  }) async {
+    /// 上游 beta9：显式指定 SimpleCache 键（质量/音源隔离），传了就压过默认推导
+    String? cacheKey,
+    bool allowDefaultCacheKey = true,  }) async {
     final mergedHeaders = <String, String>{
       ...?song.streamHeaders,
       ...?headers,
@@ -112,6 +114,9 @@ class MeluneNativePlayer {
         headers: mergedHeaders.isNotEmpty ? mergedHeaders : null,
       );
     }
+    // 显式 cacheKey 优先；否则退回稳定身份推导（酷狗 hash / 同名匹配 / 插件 pl_<id>）
+    final effectiveCacheKey = cacheKey ??
+        (allowDefaultCacheKey ? _cacheKeyFor(song, hashHint) : null);
     final ok = await _safeInvoke<bool>('loadAndPlay', {
       'url': url,
       'autoPlay': autoPlay,
@@ -119,8 +124,7 @@ class MeluneNativePlayer {
       'queueIndex': queueIndex,
       'startPositionMs': startPositionMs,
       if (durationOverrideMs > 0) 'durationOverrideMs': durationOverrideMs,
-      'cacheKey': _cacheKeyFor(song, hashHint),
-      'songId': song.id,
+      'cacheKey': effectiveCacheKey,      'songId': song.id,
       'hash': _stableHash(song, hashHint),
       'albumId': song.albumId ?? '',
       'mixSongId': song.mixSongId ?? 0,
@@ -147,7 +151,9 @@ class MeluneNativePlayer {
     String hashHint = '',
     /// 试听片段/截断源：用真实音频时长顶掉元数据时长，进度条才不会在片段末尾突然跳满
     int durationOverrideMs = 0,
-  }) async {
+    /// 上游 beta9：显式指定 SimpleCache 键（质量/音源隔离），传了就压过默认推导
+    String? cacheKey,
+    bool allowDefaultCacheKey = true,  }) async {
     final mergedHeaders = <String, String>{
       ...?song.streamHeaders,
       ...?headers,
@@ -161,6 +167,9 @@ class MeluneNativePlayer {
         headers: mergedHeaders.isNotEmpty ? mergedHeaders : null,
       );
     }
+    // 显式 cacheKey 优先；否则退回稳定身份推导（酷狗 hash / 同名匹配 / 插件 pl_<id>）
+    final effectiveCacheKey = cacheKey ??
+        (allowDefaultCacheKey ? _cacheKeyFor(song, hashHint) : null);
     final ok = await _safeInvoke<bool>('loadTrackWithCrossfade', {
       'url': url,
       'autoPlay': autoPlay,
@@ -170,8 +179,7 @@ class MeluneNativePlayer {
       // 选 4.0s/6.0s 都被压成 5s 或被下面 Dart 钳位，看着像「设置没生效」
       'fadeDurationMs': fadeDurationMs.clamp(150, 6500),
       if (durationOverrideMs > 0) 'durationOverrideMs': durationOverrideMs,
-      'cacheKey': _cacheKeyFor(song, hashHint),
-      'songId': song.id,
+      'cacheKey': effectiveCacheKey,      'songId': song.id,
       'hash': _stableHash(song, hashHint),
       'albumId': song.albumId ?? '',
       'mixSongId': song.mixSongId ?? 0,
@@ -573,11 +581,13 @@ class MeluneNativePlayer {
     ParsedLyrics lyrics, {
     int offsetMs = 0,
     bool showTranslation = true,
+    int? trackSeq,
   }) async {
     if (lyrics.lines.isEmpty) return;
     await _safeInvoke('setLyricsTimeline', {
       'offsetMs': offsetMs,
       'showTranslation': showTranslation,
+      'trackSeq': ?trackSeq,
       'lines': [
         for (final line in lyrics.lines)
           {
@@ -600,6 +610,7 @@ class MeluneNativePlayer {
   /// so vivo OriginOS Atomic Walkman (`vivomusicmix_*`) & Android Auto browse lists stay live (Fixes #139).
   Future<bool> syncBrowseCatalogs({
     List<Song>? queue,
+    int? currentIndex,
     List<Song>? favorites,
     List<Song>? local,
   }) async {
@@ -621,6 +632,7 @@ class MeluneNativePlayer {
     ];
     final payload = <String, dynamic>{
       if (queue != null) 'queue': encode(queue, 120),
+      'currentIndex': ?currentIndex,
       if (favorites != null) 'favorites': encode(favorites, 200),
       if (local != null) 'local': encode(local, 200),
     };
@@ -643,9 +655,45 @@ class MeluneNativeSystem {
   static const _channel = MethodChannel('com.xhd2005.puretone.v3/system');
   static const _sensorChannel = EventChannel('com.xhd2005.puretone.v3/sensors');
   static const _downloadsChannel = EventChannel('com.xhd2005.puretone.v3/downloads');
+  static const _tvKeysChannel = EventChannel('com.xhd2005.puretone.v3/tv_keys');
 
   Stream<({double gx, double gy, double gz})>? _gravityBroadcast;
   Stream<Map<String, dynamic>>? _downloadsBroadcast;
+  Stream<({String key, bool repeat, int keyCode, String type})>? _tvKeysBroadcast;
+
+  /// Native Android TV Activity `dispatchKeyEvent` fallback & focus-recovery stream
+  /// (Fixes Issues #140, #151 & #158 on Android 8–10 OEM TVs & projectors).
+  Stream<({String key, bool repeat, int keyCode, String type})>
+      get tvKeyFallbackStream {
+    if (_tvKeysBroadcast != null) return _tvKeysBroadcast!;
+    if (kIsWeb || !Platform.isAndroid) {
+      _tvKeysBroadcast =
+          const Stream<({String key, bool repeat, int keyCode, String type})>.empty()
+              .asBroadcastStream();
+      return _tvKeysBroadcast!;
+    }
+    try {
+      _tvKeysBroadcast = _tvKeysChannel
+          .receiveBroadcastStream()
+          .where((event) => event is Map)
+          .map((event) {
+            final map = Map<String, dynamic>.from(event as Map);
+            return (
+              key: (map['key'] ?? '').toString(),
+              repeat: map['repeat'] == true,
+              keyCode: (map['keyCode'] as num?)?.toInt() ?? 0,
+              type: (map['type'] ?? 'key').toString(),
+            );
+          })
+          .where((e) => e.key.isNotEmpty)
+          .asBroadcastStream();
+    } catch (_) {
+      _tvKeysBroadcast =
+          const Stream<({String key, bool repeat, int keyCode, String type})>.empty()
+              .asBroadcastStream();
+    }
+    return _tvKeysBroadcast!;
+  }
 
   /// 音频输出路由变化（车载蓝牙接入/断开）。原生 MeluneAudioRoute 反向推送。
   static void Function(bool isBluetooth, String name)? onAudioRoute;

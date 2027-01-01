@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:melune_v3/models/music_models.dart';
 import 'package:melune_v3/services/kugou/kugou_api.dart';
@@ -389,6 +390,15 @@ class MeluneAppState extends ChangeNotifier {
   // ==================== SWR PLAYLIST TRACK CACHE (0ms Instant Open!) ====================
   final Map<String, ({List<Song> songs, int total, int totalVer, int fetchedAtMs})> _playlistTrackCache = {};
   static const String favoriteCacheKey = '__melune_favorites__';
+  static const int playlistCacheSchemaVersion = 2;
+
+  /// Detects pre-R2 persisted playlist caches (`schemaVer < 2`) whose songs were saved
+  /// before `albuminfo.name` normalization, so upgrading users refresh albums once automatically.
+  static bool isLegacyEmptyAlbumDiskPayload(Map<dynamic, dynamic> decoded, List<Song> songs) {
+    final ver = (decoded['schemaVer'] as num?)?.toInt() ?? 1;
+    if (ver >= playlistCacheSchemaVersion) return false;
+    return songs.length >= 5 && songs.take(10).every((s) => s.album.trim().isEmpty);
+  }
 
   // ==================== OFFICIAL BLACKLIST & MASTER COVER & DOWNLOADS ====================
   List<Map<String, dynamic>> blacklistedSongs = const [];
@@ -602,6 +612,7 @@ class MeluneAppState extends ChangeNotifier {
     if (entry == null) return;
     if (cacheKey == favoriteCacheKey) {
       await AtomicFileStore.instance.writeJsonAtomic('cache/favorites.json', {
+        'schemaVer': playlistCacheSchemaVersion,
         'ts': entry.fetchedAtMs,
         'total': entry.total,
         'totalVer': entry.totalVer,
@@ -619,6 +630,7 @@ class MeluneAppState extends ChangeNotifier {
     for (final k in keys.take(8)) {
       final e = _playlistTrackCache[k]!;
       slim[k] = {
+        'schemaVer': playlistCacheSchemaVersion,
         'ts': e.fetchedAtMs,
         'total': e.total,
         'totalVer': e.totalVer,
@@ -962,6 +974,31 @@ class MeluneAppState extends ChangeNotifier {
         (isFavorite ? PlaylistSortMode.newest : PlaylistSortMode.defaultOrder);
   }
 
+  /// Quality- and source-isolated Media3 SimpleCache key (1:1 v2.9.1 `buildAudioCacheKey`).
+  /// Ensures switching from 128k to FLAC/Hi-Res NEVER collides with cached 128k bytes,
+  /// and trial snippets (`isTrial == true`) NEVER get persisted to disk cache.
+  static String? buildAudioCacheKey(
+    Song song,
+    AudioQuality quality, {
+    bool isTrial = false,
+    String? sourceLabel,
+  }) {
+    if (isTrial || song.isLocal || song.isLiveStream) return null;
+    final base = song.hash.isNotEmpty ? song.hash.toLowerCase() : song.id;
+    if (base.isEmpty) return null;
+    final rawSrc = (sourceLabel ?? '').trim().toLowerCase();
+    final bucket = rawSrc.contains('网易') || rawSrc.contains('netease')
+        ? 'netease'
+        : rawSrc.contains('qq')
+            ? 'qqmusic'
+            : rawSrc.contains('酷我')
+                ? 'kuwo'
+                : rawSrc.contains('云盘')
+                    ? 'cloud'
+                    : (song.isPluginSource ? 'plugin' : 'official');
+    return 'v2:$base:${quality.id}:$bucket';
+  }
+
   void setPlaylistSortMode(String key, PlaylistSortMode mode) {
     playlistSortPrefs[key] = mode;
     _savePref(
@@ -1272,6 +1309,7 @@ class MeluneAppState extends ChangeNotifier {
       complianceAcceptedVersion =
           prefs.getString('v3.complianceAcceptedVersion') ?? '';
       ignoredUpdateVersion = prefs.getString('v3.ignoredUpdateVersion') ?? '';
+      prefsHydrated = true;
       appLanguage = prefs.getString('v3.appLanguage') ?? 'system';
       deviceFormFactor = prefs.getString('v3.deviceFormFactor') ?? 'auto';
       playbackSpeed = prefs.getDouble('v3.playbackSpeed') ?? 1.0;
@@ -1316,11 +1354,12 @@ class MeluneAppState extends ChangeNotifier {
             .map((m) => Song.fromJson(Map<String, dynamic>.from(m)))
             .toList();
         if (favList.isNotEmpty) {
+          final needsAlbumUpgrade = isLegacyEmptyAlbumDiskPayload(decFav, favList);
           _playlistTrackCache[favoriteCacheKey] = (
             songs: favList,
             total: (decFav['total'] as num?)?.toInt() ?? favList.length,
-            totalVer: (decFav['totalVer'] as num?)?.toInt() ?? 0,
-            fetchedAtMs: (decFav['ts'] as num?)?.toInt() ?? 0,
+            totalVer: needsAlbumUpgrade ? -1 : ((decFav['totalVer'] as num?)?.toInt() ?? 0),
+            fetchedAtMs: needsAlbumUpgrade ? 1 : ((decFav['ts'] as num?)?.toInt() ?? 0),
           );
           _rebuildFavoriteIndex(favList);
           if (migrateFav) {
@@ -1345,11 +1384,12 @@ class MeluneAppState extends ChangeNotifier {
                 .map((m) => Song.fromJson(Map<String, dynamic>.from(m)))
                 .toList();
             if (list.isNotEmpty) {
+              final needsAlbumUpgrade = isLegacyEmptyAlbumDiskPayload(v, list);
               _playlistTrackCache['$k'] = (
                 songs: list,
                 total: (v['total'] as num?)?.toInt() ?? list.length,
-                totalVer: (v['totalVer'] as num?)?.toInt() ?? 0,
-                fetchedAtMs: (v['ts'] as num?)?.toInt() ?? 0,
+                totalVer: needsAlbumUpgrade ? -1 : ((v['totalVer'] as num?)?.toInt() ?? 0),
+                fetchedAtMs: needsAlbumUpgrade ? 1 : ((v['ts'] as num?)?.toInt() ?? 0),
               );
             }
           }
@@ -2464,6 +2504,26 @@ class MeluneAppState extends ChangeNotifier {
     if (nextIdx == idx) return;
     final item = ordered.removeAt(idx);
     ordered.insert(nextIdx, item);
+    homeShortcutOrder = ordered;
+    if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
+    _savePref((p) => p.setStringList('v3.homeShortcutOrder', ordered));
+    notifyListeners();
+  }
+
+  /// Drag-to-reorder from the customize sheet (`SliverReorderableList.onReorderItem`
+  /// already hands over insertion indices, so no extra ±1 juggling here).
+  void reorderHomeShortcut(
+    int oldIndex,
+    int newIndex,
+    List<String> allAvailableIds,
+  ) {
+    final ordered = resolvedHomeShortcutIds(allAvailableIds);
+    if (oldIndex < 0 || oldIndex >= ordered.length) return;
+    var target = newIndex.clamp(0, ordered.length);
+    if (target > oldIndex) target -= 1;
+    if (target == oldIndex) return;
+    final item = ordered.removeAt(oldIndex);
+    ordered.insert(target, item);
     homeShortcutOrder = ordered;
     if (hapticsEnabled) MeluneNativeSystem.instance.haptic('selection');
     _savePref((p) => p.setStringList('v3.homeShortcutOrder', ordered));
@@ -3739,13 +3799,20 @@ class MeluneAppState extends ChangeNotifier {
       autoPlay: true,
       headers: st.headers,
       hashHint: await _nativeHashHint(song),
-    );
+      cacheKey: buildAudioCacheKey(
+        song,
+        st.quality,
+        isTrial: st.isTrial,
+        sourceLabel: cand.sourceName,
+      ),
+      allowDefaultCacheKey: false,    );
     if (seq == _trackSeq && lyrics.lines.isNotEmpty) {
       unawaited(
         MeluneNativePlayer.instance.syncLyricsTimeline(
           lyrics,
           offsetMs: lyricOffsetFor(song),
           showTranslation: showTranslation,
+          trackSeq: seq,
         ),
       );
     }
@@ -4086,13 +4153,15 @@ class MeluneAppState extends ChangeNotifier {
           // 原生 runPrefetch 直接跳过（`upcoming n=2 first=` 是空）。
           final hint = await _nativeHashHint(c.song);
           final stable = c.song.hash.isNotEmpty ? c.song.hash : hint;
-          return <String, dynamic>{
+          final prefCacheKey = buildAudioCacheKey(
+            c.song,
+            st.quality,
+            isTrial: st.isTrial,
+            sourceLabel: st.sourceLabel,
+          );          return <String, dynamic>{
             'url': st.url,
             'queueIndex': c.queueIndex,
-            'cacheKey': stable.isNotEmpty
-                ? 'kg_${stable.toLowerCase()}'
-                : (c.song.isPluginSource ? 'pl_${c.song.id}' : null),
-            'songId': c.song.id,
+            if (prefCacheKey != null) 'cacheKey': prefCacheKey,            'songId': c.song.id,
             'hash': stable,
             'albumId': c.song.albumId ?? '',
             'mixSongId': c.song.mixSongId ?? 0,
@@ -4189,7 +4258,12 @@ class MeluneAppState extends ChangeNotifier {
     }
 
     final nativeHashHint = await _nativeHashHint(song);
-    if (shouldCrossfade) {
+    final streamCacheKey = buildAudioCacheKey(
+      song,
+      resolved.quality,
+      isTrial: resolved.isTrial,
+      sourceLabel: resolved.sourceLabel,
+    );    if (shouldCrossfade) {
       // 过渡时长必须真的按设置走：以前 fade/rhythm/natural 分别被 clamp 到 3.5s / 2.8s / 2.6s，
       // 于是设置里选 4.0s、6.0s 完全没反应 —— 「deck 智能切歌过渡没生效」就是这个钳位。
       final wantDur = transitionDurationMs > 0 ? transitionDurationMs : 2500;
@@ -4214,7 +4288,8 @@ class MeluneAppState extends ChangeNotifier {
         headers: resolved.headers,
         hashHint: nativeHashHint,
         durationOverrideMs: trialMs,
-      );
+        cacheKey: streamCacheKey,
+        allowDefaultCacheKey: false,      );
     } else {
       await MeluneNativePlayer.instance.loadAndPlay(
         url: resolved.url,
@@ -4226,20 +4301,27 @@ class MeluneAppState extends ChangeNotifier {
         headers: resolved.headers,
         hashHint: nativeHashHint,
         durationOverrideMs: trialMs,
-      );
+        cacheKey: streamCacheKey,
+        allowDefaultCacheKey: false,      );
     }
     if (seq != _trackSeq) return;
-    // CRITICAL RACE FIX (#137 / #139 / OriginOS 7):
-    // `_loadLyricsFor` runs concurrently and often resolves BEFORE `_resolvePlayableStream` +
-    // `loadAndPlay` finishes; `loadAndPlay` resets `desktopLyricTimeline` & `ColorOsLyricsPublisher`.
-    // Re-sync the loaded timeline immediately after native track load so Dynamic Island, Atomic
-    // Island, Fluid Cloud & Bluetooth AVRCP ALWAYS receive online lyrics!
+    // Sync active queue + currentIndex to Android MediaLibraryService (vivo OriginOS Atomic Walkman #139)
+    unawaited(
+      MeluneNativePlayer.instance.syncBrowseCatalogs(
+        queue: queue,
+        currentIndex: idx,
+      ),
+    );
+    // CRITICAL RACE FIX (#137 / #139 / OriginOS 6/7):
+    // Re-sync the loaded timeline with explicit trackSeq after native track load so
+    // Dynamic Island, Atomic Island, Fluid Cloud & Bluetooth AVRCP ALWAYS receive lyrics!
     if (lyrics.lines.isNotEmpty) {
       unawaited(
         MeluneNativePlayer.instance.syncLyricsTimeline(
           lyrics,
           offsetMs: lyricOffsetFor(song),
           showTranslation: showTranslation,
+          trackSeq: seq,
         ),
       );
     }
@@ -4311,7 +4393,13 @@ class MeluneAppState extends ChangeNotifier {
       autoPlay: wasPlaying,
       headers: resolved.headers,
       hashHint: await _nativeHashHint(song),
-    );
+      cacheKey: buildAudioCacheKey(
+        song,
+        resolved.quality,
+        isTrial: resolved.isTrial,
+        sourceLabel: resolved.sourceLabel,
+      ),
+      allowDefaultCacheKey: false,    );
     isPlaying = wasPlaying;
     _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
     if (seq == _trackSeq && lyrics.lines.isNotEmpty) {
@@ -4320,11 +4408,14 @@ class MeluneAppState extends ChangeNotifier {
           lyrics,
           offsetMs: lyricOffsetFor(song),
           showTranslation: showTranslation,
+          trackSeq: seq,
         ),
       );
     }
     if (resolved.quality == q) {
       showToast('已切换至 ${resolved.quality.label}');
+    } else if ((resolved.qualityCapReason ?? '').isNotEmpty) {
+      showToast(resolved.qualityCapReason!);
     } else {
       showToast('当前歌曲最高支持 ${resolved.quality.label}，已自动匹配');
     }
@@ -4591,6 +4682,7 @@ class MeluneAppState extends ChangeNotifier {
         parsed,
         offsetMs: lyricOffsetFor(song),
         showTranslation: showTranslation,
+        trackSeq: seq,
       ),
     );
   }
@@ -4724,6 +4816,13 @@ class MeluneAppState extends ChangeNotifier {
           final nextLine = liveLyricLine;
           if (liveLyricNotifier.value != nextLine) {
             liveLyricNotifier.value = nextLine;
+            if (!kIsWeb &&
+                Platform.isAndroid &&
+                isPlaying &&
+                (showLockScreenLyrics || bluetoothCarLyrics) &&
+                nextLine.isNotEmpty) {
+              unawaited(MeluneNativePlayer.instance.setLiveLyric(nextLine));
+            }
           }
           // Only notify full app tree if play state or duration materially changed!
           if (prevPlaying != isPlaying || (d > 0 && (prevDur - d).abs() > 500)) {
@@ -4885,4 +4984,3 @@ class MeluneAppScope extends InheritedNotifier<MeluneAppState> {
     return context.dependOnInheritedWidgetOfExactType<MeluneAppScope>()?.notifier;
   }
 }
-

@@ -172,7 +172,7 @@ class _MeluneComplianceDisclaimerDialogState
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '弥音 · MELUNE v${widget.version} · 共 ${kMeluneComplianceClauses.length} 条 · 更新后首次启动确认',
+                    '弥音 · MELUNE ${widget.version} · 共 ${kMeluneComplianceClauses.length} 条 · 更新后首次启动确认',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
