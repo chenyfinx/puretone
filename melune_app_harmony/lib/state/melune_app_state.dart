@@ -14,6 +14,7 @@ import 'package:melune_v3/services/palette/vyrbe_palette.dart';
 import 'package:melune_v3/services/lx/lx_source_manager.dart';
 import 'package:melune_v3/services/plugins/melune_plugin_hub.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
+import 'package:melune_v3/services/storage/boot_probe.dart';
 import 'package:melune_v3/services/storage/melune_cover_store.dart';
 import 'package:melune_v3/services/storage/melune_image_cache.dart';
 import 'package:melune_v3/services/sync/melune_connect_service.dart';
@@ -1040,8 +1041,27 @@ class MeluneAppState extends ChangeNotifier {
 
   Future<void> initialize() async {
     await _loadPersisted();
+    MeluneBootProbe.mark('prefs_loaded');
     // 冷启先用上次落盘的首页/榜单/歌单快照把首屏填满，再让网络数据覆盖回来。
     _restoreHomeSnapshotIfEmpty();
+    MeluneBootProbe.mark('snapshot_restored');
+    // 首页/发现页的网络请求必须最早发出：以前它们排在 `_restoreSpatialChoice()`
+    // （最多 3s 的原生往返）后面，等于冷启白等最多 3 秒才开始拉榜单和新歌，
+    // 「编辑精选 / 新歌速递」在这段时间一直是空的。现在先发网络，再收尾其他初始化。
+    unawaited(refreshHomeData().then((_) => MeluneBootProbe.mark('home_ready')));
+    unawaited(_loadHotSearch());
+    unawaited(refreshBlacklist());
+    unawaited(_restoreLocalSongs());
+    unawaited(refreshLocalAudio());
+    // 洛雪（.js）音源：冷启动唤醒沙箱，给已导入的源做一次 inited 握手。
+    // 内置源照常注册（它就是「酷我直连」那条可用的源），但不再打 [SELFTEST] 日志、
+    // 也不再跑冷启取址自检（那一步会真发网络请求 + Range 探活 + 抓歌词，只属于开发期）。
+    unawaited(LxSourceManager.instance.initAll().then((_) async {
+      for (final asset in kLxBundledDevSources) {
+        await LxSourceManager.instance.importBundledDevSource(asset);
+      }
+    }));
+    unawaited(pluginHub.initialize());
     // Cold-reattach recovery (#138): if foreground EchoPlaybackService is still actively playing,
     // immediately adopt live playback state so MiniPlayer & progress stay in sync.
     unawaited(_syncLiveServiceSnapshotOnReattach());
@@ -1062,6 +1082,9 @@ class MeluneAppState extends ChangeNotifier {
     try {
       await _restoreSpatialChoice().timeout(const Duration(seconds: 3));
     } catch (_) {}
+    // 这个点很关键：老代码把首页/榜单请求压在这一步之后，所以
+    // `spatial_restored - prefs_loaded` 就是老版本白等的那段时间。
+    MeluneBootProbe.mark('spatial_restored');
     unawaited(MeluneNativePlayer.instance.setTransitionConfig(
       transitionMode,
       transitionDurationMs,
@@ -1096,24 +1119,6 @@ class MeluneAppState extends ChangeNotifier {
       desktopLyricsColor = (cfg['colorPreset'] ?? 'dynamic').toString();
       notifyListeners();
     }));
-    unawaited(pluginHub.initialize());
-    // 洛雪（.js）音源：冷启动唤醒沙箱，给已导入的源做一次 inited 握手。
-    // 内置源照常注册（它就是「酷我直连」那条可用的源），但不再打 [SELFTEST] 日志、
-    // 也不再跑冷启取址自检（那一步会真发网络请求 + Range 探活 + 抓歌词，只属于开发期）。
-    unawaited(LxSourceManager.instance.initAll().then((_) async {
-      for (final asset in kLxBundledDevSources) {
-        await LxSourceManager.instance.importBundledDevSource(asset);
-      }
-    }));
-    // 冷启动就把本地库拉回来（原生侧会复用上次选的目录 + 沙箱 Music 目录）
-    unawaited(_restoreLocalSongs());
-    unawaited(refreshLocalAudio());
-    // 上游 beta.8 在 init 里就会拉一次首页/发现页数据（榜单、新歌速递、风格电台）。
-    // 移植时这一行漏掉了，结果发现页「编辑精选」banner 和新歌速递列表一直空着
-    // （featuredSong = newSongs.first ?? dailySongs.first，两者都空就没有 banner）。
-    unawaited(refreshHomeData());
-    unawaited(_loadHotSearch());
-    unawaited(refreshBlacklist());
     // 车载蓝牙接入时原生 MeluneAudioRoute 会反向推一次 audioRoute
     MeluneNativeSystem.initAudioRouteListener();
     MeluneNativeSystem.onAudioRoute = _onAudioRoute;
@@ -1141,6 +1146,7 @@ class MeluneAppState extends ChangeNotifier {
       }
       notifyListeners();
     });
+    MeluneBootProbe.mark('init_done');
   }
 
   Future<void> _loadPersisted() async {
@@ -1478,6 +1484,14 @@ class MeluneAppState extends ChangeNotifier {
             unawaited(_loadLyricsFor(cur, seq));
             unawaited(_loadClimaxFor(cur, seq));
             unawaited(_loadCommentCountFor(cur, seq));
+            // 冷启这一刻原生还没有音源，锁屏/控制中心会退回「弥音 3.0」兜底文案。
+            // 从队列快照恢复出来的这首就是「正在播放」，先把展示信息推过去。
+            unawaited(
+              MeluneNativePlayer.instance.updateNowPlaying(
+                song: cur,
+                durationMs: durationMs,
+              ),
+            );
           }
         }
       }

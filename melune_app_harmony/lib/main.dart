@@ -12,6 +12,7 @@ import 'package:melune_v3/services/i18n/melune_i18n.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/kugou/kugou_api.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
+import 'package:melune_v3/services/storage/boot_probe.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
 import 'package:melune_v3/ui/pc/pc_prism_theme.dart';
@@ -24,6 +25,7 @@ import 'package:melune_v3/ui/widgets/melune_widgets.dart';
 import 'package:prism_ui/prism_ui.dart';
 
 void main() {
+  MeluneBootProbe.mark('dart_main');
   WidgetsFlutterBinding.ensureInitialized();
   CrossPlatformAudioEngine.ensureInitialized();
 
@@ -39,7 +41,6 @@ void main() {
   if (kLxSandboxSelfTest) {
     unawaited(_lxSandboxSelfTest());
   }
-  _dumpCoverProbe();
 }
 
 /// 临时自检开关：验证鸿蒙侧隐藏 Web 的 JS 沙箱能不能跑洛雪脚本协议。
@@ -101,6 +102,9 @@ lx.send(lx.EVENT_NAMES.inited, {
 
 /// 一次性封面链路取证：把首页列表接口的原始 payload 摘要落到沙箱
 /// `cache/cover_probe.json`，掉线/重启也不会丢证据，可以直接 hdc 拉下来看。
+///
+/// 只在 debug 包里跑：release 包每次冷启都多打一轮首页接口（还要占 6s 后的
+/// 网络与 CPU），属于开发期取证，不能带进正式包。
 Future<void> _dumpCoverProbe() async {
   try {
     await Future<void>.delayed(const Duration(seconds: 6));
@@ -276,13 +280,17 @@ class _MeluneV3AppState extends State<MeluneV3App> {
     if (widget.autoInitialize) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
-        final dev = await MeluneNativeSystem.instance.getDeviceInfo();
-        final ed = (dev['edition'] ?? '').toString().trim();
-        if (ed.isNotEmpty && ed != MeluneEditionConfig.nativeEditionHint) {
-          MeluneEditionConfig.nativeEditionHint = ed;
-          if (mounted) setState(() {});
-        }
-        if (mounted) await _appState.initialize();
+        MeluneBootProbe.mark('first_frame');
+        // edition 探测别挡住 initialize：两者并行。这个原生调用只影响 UI 分支，
+        // 串在 initialize 前面会让首页网络请求整体晚一步出发。
+        unawaited(MeluneNativeSystem.instance.getDeviceInfo().then((dev) {
+          final ed = (dev['edition'] ?? '').toString().trim();
+          if (ed.isNotEmpty && ed != MeluneEditionConfig.nativeEditionHint) {
+            MeluneEditionConfig.nativeEditionHint = ed;
+            if (mounted) setState(() {});
+          }
+        }));
+        await _appState.initialize();
       });
     }
   }

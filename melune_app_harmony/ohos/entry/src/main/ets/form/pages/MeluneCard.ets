@@ -484,6 +484,20 @@ struct MeluneCard {
                   .margin({ top: 1 })
                   .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
               }
+              // 2×2 也要显示当前歌词行：4×4 早就有了，这一档一直缺，
+              // 用户在桌面看到的就只有歌名、没有「正在唱哪一句」。
+              // 只有一行，落在艺人下面；空句（间奏/纯音乐/未取到词）不占位，卡面高度不变。
+              if (this.lyric.length > 0) {
+                Text(this.lyric)
+                  .fontSize(10)
+                  .lineHeight(12)
+                  .fontColor(LYRIC)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                  .margin({ top: 2 })
+                  .textShadow({ radius: 4, color: '#99000000', offsetX: 0, offsetY: 1 })
+              }
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)

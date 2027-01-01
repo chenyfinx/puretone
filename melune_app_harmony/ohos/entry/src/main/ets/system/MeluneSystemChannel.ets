@@ -13,6 +13,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { BootProbe } from '../boot/BootProbe';
 
 const TAG: string = 'MeluneSystem';
 const SYSTEM_CHANNEL: string = 'com.xhd2005.puretone.v3/system';
@@ -242,6 +243,16 @@ export class MeluneSystemChannel {
     switch (method) {
       case 'getDeviceInfo':
         this.getDeviceInfo(result);
+        return;
+      case 'bootProbe':
+        result.success({
+          'abilityMs': BootProbe.abilityMs,
+          'windowStageMs': BootProbe.windowStageMs,
+          'engineMs': BootProbe.engineMs,
+          'indexMs': BootProbe.indexMs,
+          'webLxMs': BootProbe.webLxMs,
+          'webPluginMs': BootProbe.webPluginMs
+        });
         return;
       case 'getAppDataDir':
         result.success(this.ctx.filesDir);

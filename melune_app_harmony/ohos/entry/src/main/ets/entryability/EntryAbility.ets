@@ -1,5 +1,6 @@
 
 import { FlutterAbility, FlutterEngine } from '@ohos/flutter_ohos';
+import { BootProbe } from '../boot/BootProbe';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { MelunePlayerChannel } from '../player/MelunePlayerChannel';
 import { MeluneSystemChannel } from '../system/MeluneSystemChannel';
@@ -31,6 +32,7 @@ export default class EntryAbility extends FlutterAbility {
   private backgroundedAt: number = 0;
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    BootProbe.windowStageMs = Date.now();
     super.onWindowStageCreate(windowStage);
     this.windowStageRef = windowStage;
     if (this.cardLaunchNeedsMinimize) {
@@ -39,6 +41,7 @@ export default class EntryAbility extends FlutterAbility {
   }
 
   configureFlutterEngine(flutterEngine: FlutterEngine) {
+    BootProbe.engineMs = Date.now();
     super.configureFlutterEngine(flutterEngine)
     GeneratedPluginRegistrant.registerWith(flutterEngine)
     // 弥音自己的播放通道：Dart 侧 MeluneNativePlayer 走的就是 com.xhd2005.puretone.v3/player
@@ -82,6 +85,7 @@ export default class EntryAbility extends FlutterAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    BootProbe.abilityMs = Date.now();
     this.readCardIntent(want);
     super.onCreate(want, launchParam);
     // 卡片播控冷启：这次拉起只是为了放歌，播完就回到桌面，别把用户按在 App 里。

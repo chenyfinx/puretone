@@ -462,14 +462,29 @@ export class MelunePlayerChannel {
       ts: now
     };
     const path: string = `${this.ctx.filesDir}/${LAST_STREAM_FILE}`;
+    // 先写临时文件再 rename 覆盖：实测出现过主文件被写成 0 字节的情况
+    // （open TRUNC 成功、write 失败），之后冷启永远补不出歌名/封面，
+    // 锁屏与控制中心就只剩兜底的「弥音 3.0」。整份替换才不会把好文件毁掉。
+    const tmp: string = `${path}.tmp`;
+    const payload: string = JSON.stringify(data);
     try {
-      const file = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE
+      const file = fileIo.openSync(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE
         | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(file.fd, JSON.stringify(data));
-      fileIo.closeSync(file);
+      try {
+        fileIo.writeSync(file.fd, payload);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      const size: number = fileIo.statSync(tmp).size;
+      if (size <= 0) {
+        this.diag(`last stream write empty size=${size}`);
+        return;
+      }
+      fileIo.renameSync(tmp, path);
     } catch (e) {
       const err = e as BusinessError;
       hilog.warn(0x0D00, TAG, `last stream write failed %{public}s`, err.message);
+      this.diag(`last stream write failed ${err.message}`);
     }
   }
 
@@ -1433,6 +1448,43 @@ export class MelunePlayerChannel {
     }
   }
 
+  /**
+   * 只更新「正在播放」的展示信息（歌名/歌手/专辑/封面/时长），不碰播放器音源。
+   * 冷启用：Dart 从队列快照恢复出上次那首，可原生这时还没有音源，
+   * 以前只能靠 last_stream 落盘文件补——文件一旦坏成 0 字节，
+   * 锁屏/控制中心就退回兜底的「弥音 3.0」，歌名和封面全丢。
+   * 这里不清歌词：整曲 LRC 与当前句由 setLyricsTimeline / setLiveLyric 独立推。
+   */
+  private applyNowPlayingMeta(call: MethodCall): void {
+    const meta: ESObject = call.argument('metadata');
+    if (!(meta instanceof Map)) {
+      return;
+    }
+    const m = meta as Map<Object, Object>;
+    const t = m.get('title');
+    const title: string = t === undefined || t === null ? '' : `${t}`;
+    if (title.length === 0) {
+      return;
+    }
+    const a = m.get('artist');
+    const al = m.get('album');
+    const cov = m.get('coverUrl');
+    const d = m.get('durationMs');
+    const durationMs: number = typeof d === 'number' ? (d as number) : 0;
+    this.currentTitle = title;
+    this.currentArtist = a === undefined || a === null ? '' : `${a}`;
+    this.currentAlbum = al === undefined || al === null ? '' : `${al}`;
+    const cover: string = cov === undefined || cov === null ? '' : `${cov}`;
+    if (durationMs > 0) {
+      this.trackDurationMs = durationMs;
+    }
+    this.session.updateMetadata(this.currentTitle, this.currentArtist, this.currentAlbum, durationMs);
+    this.session.setCoverUrl(cover);
+    // 顺手补进 last_stream：原生有音源时会把这份展示信息连同播放态一起落盘
+    this.saveLastStream();
+    this.diag(`now playing meta title=${title} cover=${cover.length > 0 ? 1 : 0} dur=${durationMs}`);
+  }
+
   /** 真正放歌：Dart 已经把可播地址换好了，这里只负责喂给 AVPlayer。 */
   private loadAndPlay(call: MethodCall, result: MethodResult): void {
     const url = this.strArg(call, 'url', '');
@@ -2376,6 +2428,11 @@ export class MelunePlayerChannel {
       case 'loadAndPlay':
       case 'loadTrackWithCrossfade':
         this.loadAndPlay(call, result);
+        return;
+      case 'setNowPlayingMeta':
+        // 冷启恢复上次曲目：只补锁屏/控制中心的展示信息，不设音源、不改播放态
+        this.applyNowPlayingMeta(call);
+        result.success(true);
         return;
       case 'play':
         this.player.play().then(() => result.success(true)).catch(() => result.success(false));

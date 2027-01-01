@@ -194,6 +194,24 @@ class MeluneNativePlayer {
     await _safeInvoke('syncUpcomingTracks', {'entries': entries});
   }
 
+  /// 冷启恢复上次曲目时，把歌名/歌手/封面推给系统会话（锁屏、控制中心、蓝牙）。
+  /// 只改展示信息，不设音源、不动播放态——音源要等真正起播时再由 loadAndPlay 设。
+  Future<void> updateNowPlaying({
+    required Song song,
+    int durationMs = 0,
+  }) async {
+    if (CrossPlatformAudioEngine.isActivePlatform) return;
+    await _safeInvoke<bool>('setNowPlayingMeta', {
+      'metadata': {
+        'title': song.title,
+        'artist': song.artist,
+        'album': song.album,
+        'coverUrl': song.coverUrl,
+        'durationMs': durationMs > 0 ? durationMs : song.durationSec * 1000,
+      },
+    });
+  }
+
   Future<void> play() async {
     if (CrossPlatformAudioEngine.isActivePlatform) {
       await CrossPlatformAudioEngine.instance.play();
@@ -1218,6 +1236,22 @@ class MeluneNativeSystem {
       if (res != null) return Map<String, dynamic>.from(res);
     } catch (_) {}
     return const {'brand': 'Android', 'model': 'Phone', 'versionName': '3.0.0-beta.1'};
+  }
+
+  /// 冷启计时探针（鸿蒙侧 BootProbe）：返回各阶段系统墙钟毫秒。
+  /// 端上拿不到时返回空 Map，调用方按「无数据」处理即可。
+  Future<Map<String, int>> bootProbe() async {
+    try {
+      final res = await _channel.invokeMethod<Map<Object?, Object?>>('bootProbe');
+      if (res == null) return const {};
+      final out = <String, int>{};
+      res.forEach((k, v) {
+        if (v is int) out['$k'] = v;
+      });
+      return out;
+    } catch (_) {
+      return const {};
+    }
   }
 
   Future<bool> checkOverlayPermission() async {
