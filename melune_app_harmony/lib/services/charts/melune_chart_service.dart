@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../models/music_models.dart';
 import '../kugou/kugou_api.dart';
 
@@ -37,6 +39,17 @@ class MeluneChartService {
       '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36';
 
   Future<List<RankChartSummary>> charts(String platform) async {
+    final live = await _chartsLive(platform);
+    if (live.isNotEmpty) {
+      _mem[platform] = live;
+      unawaited(_persist(platform, live));
+      return live;
+    }
+    // 网络失败（或平台风控）就退回上一次落盘的榜单，至少封面和前三首还在。
+    return cachedCharts(platform);
+  }
+
+  Future<List<RankChartSummary>> _chartsLive(String platform) async {
     switch (platform) {
       case 'kugou':
         return KugouApi.instance.getRankList();
@@ -53,6 +66,58 @@ class MeluneChartService {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 平台级缓存：内存 + prefs。排行榜页首帧就能拿到「带封面」的榜单卡，
+  // 不用等四五个详情请求打完（以前串行请求，慢网下就是一片占位图）。
+  // ---------------------------------------------------------------------------
+
+  static final Map<String, List<RankChartSummary>> _mem =
+      <String, List<RankChartSummary>>{};
+
+  static const String _cachePrefix = 'v3.charts.';
+
+  Future<List<RankChartSummary>> cachedCharts(String platform) async {
+    final hit = _mem[platform];
+    if (hit != null && hit.isNotEmpty) return hit;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('$_cachePrefix$platform');
+      if (raw == null || raw.isEmpty) return const [];
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const [];
+      final listRaw = decoded['list'];
+      if (listRaw is! List) return const [];
+      final out = <RankChartSummary>[];
+      for (final e in listRaw) {
+        if (e is Map) {
+          try {
+            out.add(RankChartSummary.fromJson(Map<String, dynamic>.from(e)));
+          } catch (_) {}
+        }
+      }
+      if (out.isNotEmpty) _mem[platform] = out;
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<void> _persist(
+    String platform,
+    List<RankChartSummary> list,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '$_cachePrefix$platform',
+        jsonEncode({
+          'ts': DateTime.now().millisecondsSinceEpoch,
+          'list': list.map((c) => c.toJson()).toList(),
+        }),
+      );
+    } catch (_) {}
+  }
+
   /// 封面地址统一升到 https：网易云 picUrl / QQ frontPicUrl 都是 http，
   /// 鸿蒙默认禁明文，原样塞给 Image 会直接黑图 —— 榜单卡片「没封面」就是这个。
   static String _https(String raw) {
@@ -64,9 +129,9 @@ class MeluneChartService {
   }
 
   /// 网易云：静态表里只有名字，封面和预览曲要去 playlist 详情取。
+  /// 详情请求并发打（以前串行 4 个请求，慢网下卡片一直是占位图）。
   Future<List<RankChartSummary>> _neteaseChartsLive() async {
-    final out = <RankChartSummary>[];
-    for (final c in _neteaseCharts) {
+    return Future.wait(_neteaseCharts.map((c) async {
       var cover = '';
       var preview = const <String>[];
       try {
@@ -99,15 +164,13 @@ class MeluneChartService {
           }
         }
       } catch (_) {}
-      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
-    }
-    return out;
+      return c.copyWith(coverUrl: cover, previewSongs: preview);
+    }));
   }
 
   /// QQ：GetDetail 自带 frontPicUrl/headPicUrl（http），预览曲就是榜内前三。
   Future<List<RankChartSummary>> _qqChartsLive() async {
-    final out = <RankChartSummary>[];
-    for (final c in _qqCharts) {
+    return Future.wait(_qqCharts.map((c) async {
       var cover = '';
       var preview = const <String>[];
       try {
@@ -157,16 +220,14 @@ class MeluneChartService {
           }
         }
       } catch (_) {}
-      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
-    }
-    return out;
+      return c.copyWith(coverUrl: cover, previewSongs: preview);
+    }));
   }
 
   /// 酷我：榜单接口的 `banginfo.pic2` 才是官方榜海报；
   /// 曲目行里没有 albumcover 字段，所以别再拿第一首封面糊弄了。
   Future<List<RankChartSummary>> _kuwoChartsLive() async {
-    final out = <RankChartSummary>[];
-    for (final c in _kuwoCharts) {
+    return Future.wait(_kuwoCharts.map((c) async {
       var cover = '';
       var preview = const <String>[];
       try {
@@ -186,9 +247,8 @@ class MeluneChartService {
               .toList();
         }
       } catch (_) {}
-      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
-    }
-    return out;
+      return c.copyWith(coverUrl: cover, previewSongs: preview);
+    }));
   }
 
   /// 网易云搜一首歌，取它的专辑封面（https）。拿不到就返回空串。
@@ -530,9 +590,11 @@ class MeluneChartService {
   }
 
   Future<String> _kuwoBody(int bangId, int limit) {
+    // 必须走 https：鸿蒙默认禁明文，http 版接口在真机上直接失败，
+    // 结果就是「酷我榜单没有封面、也没有前三首」（实测 https 同参数 200、同数据）。
     return _get(
       Uri.parse(
-        'http://kbangserver.kuwo.cn/ksong.s?f=json&type=bang&data=content'
+        'https://kbangserver.kuwo.cn/ksong.s?f=json&type=bang&data=content'
         '&bangid=$bangId&pn=0&rn=$limit&show_copyright_off=0',
       ),
       headers: <String, String>{'User-Agent': _ua},
@@ -697,7 +759,7 @@ class MeluneChartService {
             name: name,
             intro: '咪咕音乐 · ${style.isEmpty ? '榜单' : style}',
             updateFrequency: '每天',
-            coverUrl: (item['imageUrl'] ?? '').toString(),
+            coverUrl: _https((item['imageUrl'] ?? '').toString()),
             zone: zone,
             previewSongs: previews,
             platform: 'migu',
@@ -773,7 +835,7 @@ class MeluneChartService {
   static Future<String> _get(
     Uri uri, {
     required Map<String, String> headers,
-    int timeoutSec = 12,
+    int timeoutSec = 8,
   }) async {
     final client = HttpClient()..connectionTimeout = Duration(seconds: timeoutSec);
     try {
@@ -796,7 +858,7 @@ class MeluneChartService {
     Uri uri,
     String body, {
     required Map<String, String> headers,
-    int timeoutSec = 12,
+    int timeoutSec = 8,
   }) async {
     final client = HttpClient()..connectionTimeout = Duration(seconds: timeoutSec);
     try {

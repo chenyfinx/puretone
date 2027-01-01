@@ -555,6 +555,32 @@ class RankChartSummary {
       platform: platform,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'rankId': rankId,
+    'name': name,
+    'intro': intro,
+    'freq': updateFrequency,
+    'cover': coverUrl,
+    'zone': zone,
+    'preview': previewSongs,
+    'platform': platform,
+  };
+
+  factory RankChartSummary.fromJson(Map<String, dynamic> j) =>
+      RankChartSummary(
+        rankId: (j['rankId'] as num?)?.toInt() ?? 0,
+        name: (j['name'] ?? '').toString(),
+        intro: (j['intro'] ?? '').toString(),
+        updateFrequency: (j['freq'] ?? '').toString(),
+        coverUrl: (j['cover'] ?? '').toString(),
+        zone: (j['zone'] ?? '热门榜').toString(),
+        previewSongs: (j['preview'] as List?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const [],
+        platform: (j['platform'] ?? 'kugou').toString(),
+      );
 }
 
 @immutable

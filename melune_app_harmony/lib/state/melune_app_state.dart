@@ -1040,6 +1040,8 @@ class MeluneAppState extends ChangeNotifier {
 
   Future<void> initialize() async {
     await _loadPersisted();
+    // 冷启先用上次落盘的首页/榜单/歌单快照把首屏填满，再让网络数据覆盖回来。
+    _restoreHomeSnapshotIfEmpty();
     // Cold-reattach recovery (#138): if foreground EchoPlaybackService is still actively playing,
     // immediately adopt live playback state so MiniPlayer & progress stay in sync.
     unawaited(_syncLiveServiceSnapshotOnReattach());
@@ -1106,6 +1108,10 @@ class MeluneAppState extends ChangeNotifier {
     // 冷启动就把本地库拉回来（原生侧会复用上次选的目录 + 沙箱 Music 目录）
     unawaited(_restoreLocalSongs());
     unawaited(refreshLocalAudio());
+    // 上游 beta.8 在 init 里就会拉一次首页/发现页数据（榜单、新歌速递、风格电台）。
+    // 移植时这一行漏掉了，结果发现页「编辑精选」banner 和新歌速递列表一直空着
+    // （featuredSong = newSongs.first ?? dailySongs.first，两者都空就没有 banner）。
+    unawaited(refreshHomeData());
     unawaited(_loadHotSearch());
     unawaited(refreshBlacklist());
     // 车载蓝牙接入时原生 MeluneAudioRoute 会反向推一次 audioRoute
@@ -1140,6 +1146,7 @@ class MeluneAppState extends ChangeNotifier {
   Future<void> _loadPersisted() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      _prefsCache = prefs;
       final tm = prefs.getString('v3.themeMode');
       if (tm == 'light') themeMode = ThemeMode.light;
       if (tm == 'dark') themeMode = ThemeMode.dark;
@@ -1555,8 +1562,21 @@ class MeluneAppState extends ChangeNotifier {
   Future<void> _savePref(Future<void> Function(SharedPreferences p) fn) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      _prefsCache = prefs;
       await fn(prefs);
     } catch (_) {}
+  }
+
+  /// 同步读 prefs（冷启快照用）：只依赖 [_loadPersisted] / [_savePref] 缓存下来的实例，
+  /// 拿不到就返回 null，绝不在这里 await，避免把首屏拖住。
+  static SharedPreferences? _prefsCache;
+
+  String? _prefsGetString(String key) {
+    try {
+      return _prefsCache?.getString(key);
+    } catch (_) {
+      return null;
+    }
   }
 
   // ==================== SETTINGS MUTATORS ====================
@@ -2728,6 +2748,7 @@ class MeluneAppState extends ChangeNotifier {
     notifyListeners();
     try {
       await KugouApi.instance.ensureDeviceIdentity();
+      _restoreHomeSnapshotIfEmpty();
       final futures = <Future<void>>[
         KugouApi.instance.getRankList().then((v) {
           if (v.isNotEmpty) rankCharts = v;
@@ -2812,9 +2833,164 @@ class MeluneAppState extends ChangeNotifier {
       await Future.wait(futures);
     } finally {
       loadingHome = false;
+      _saveHomeSnapshot();
       notifyListeners();
     }
   }
+
+  // ==================== 冷启快照（首页/发现/资料库首屏直出） ====================
+  // 冷启时首页四个分区、发现页榜单、资料库云端歌单都要等网络；网慢（或风控）时首屏
+  // 就是空骨架，看起来像「没同步」。这里把上一次成功拿到的数据落盘，冷启先在
+  // _loadPersisted() 里读回来顶着，网络回来后再用真实数据覆盖。
+  static const String _kHomeSnapshot = 'v3.homeSnapshot';
+
+  Map<String, dynamic> _playlistToJson(PlaylistSummary p) => {
+    'id': p.id,
+    'name': p.name,
+    'gid': p.globalCollectionId,
+    'listId': p.listId,
+    'cover': p.coverUrl,
+    'count': p.songCount,
+    'creator': p.creator,
+    'intro': p.intro,
+    'fav': p.isFavorite,
+    'collected': p.isCollected,
+    'private': p.isPrivate,
+    'local': p.isLocalCustom,
+    'createGid': p.createGid,
+    'ver': p.totalVer,
+  };
+
+  PlaylistSummary _playlistFromJson(Map<String, dynamic> j) => PlaylistSummary(
+    id: (j['id'] ?? '').toString(),
+    name: (j['name'] ?? '').toString(),
+    globalCollectionId: (j['gid'] ?? '').toString(),
+    listId: j['listId'] is int ? j['listId'] as int : null,
+    coverUrl: (j['cover'] ?? '').toString(),
+    songCount: (j['count'] as num?)?.toInt() ?? 0,
+    creator: (j['creator'] ?? '').toString(),
+    intro: (j['intro'] ?? '').toString(),
+    isFavorite: j['fav'] == true,
+    isCollected: j['collected'] == true,
+    isPrivate: j['private'] == true,
+    isLocalCustom: j['local'] == true,
+    createGid: (j['createGid'] ?? '').toString(),
+    totalVer: (j['ver'] as num?)?.toInt() ?? 0,
+  );
+
+  Map<String, dynamic> _chartToJson(RankChartSummary c) => {
+    'rankId': c.rankId,
+    'name': c.name,
+    'intro': c.intro,
+    'freq': c.updateFrequency,
+    'cover': c.coverUrl,
+    'zone': c.zone,
+    'preview': c.previewSongs,
+    'platform': c.platform,
+  };
+
+  RankChartSummary _chartFromJson(Map<String, dynamic> j) => RankChartSummary(
+    rankId: (j['rankId'] as num?)?.toInt() ?? 0,
+    name: (j['name'] ?? '').toString(),
+    intro: (j['intro'] ?? '').toString(),
+    updateFrequency: (j['freq'] ?? '').toString(),
+    coverUrl: (j['cover'] ?? '').toString(),
+    zone: (j['zone'] ?? '热门榜').toString(),
+    previewSongs:
+        (j['preview'] as List?)?.map((e) => e.toString()).toList() ?? const [],
+    platform: (j['platform'] ?? 'kugou').toString(),
+  );
+
+  List<Song> _songsFromJsonList(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <Song>[];
+    for (final e in raw) {
+      if (e is Map) {
+        try {
+          out.add(Song.fromJson(Map<String, dynamic>.from(e)));
+        } catch (_) {}
+      }
+    }
+    return out;
+  }
+
+  void _saveHomeSnapshot() {
+    try {
+      final data = {
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'uid': account?.userid ?? '',
+        'newSongs': newSongs.take(60).map((s) => s.toJson()).toList(),
+        'daily': dailySongs.take(60).map((s) => s.toJson()).toList(),
+        'followNew': followNewSongs.take(40).map((s) => s.toJson()).toList(),
+        'playlists': userPlaylists.map(_playlistToJson).toList(),
+        'charts': rankCharts.map(_chartToJson).toList(),
+      };
+      _savePref((p) => p.setString(_kHomeSnapshot, jsonEncode(data)));
+    } catch (e) {
+      debugPrint('[melune] save home snapshot failed: $e');
+    }
+  }
+
+  /// 冷启读回快照。快照是别的账号的就丢掉；网络数据已经回来（非空）就不覆盖。
+  void _restoreHomeSnapshotIfEmpty() {
+    if (_homeSnapshotRestored) return;
+    _homeSnapshotRestored = true;
+    try {
+      final raw = _prefsGetString(_kHomeSnapshot);
+      if (raw == null || raw.isEmpty) return;
+      final data = jsonDecode(raw);
+      if (data is! Map) return;
+      final uid = (data['uid'] ?? '').toString();
+      if (uid != (account?.userid ?? '')) {
+        // 换过账号：旧快照里的歌单/每日推荐会串号，直接丢弃。
+        return;
+      }
+      if (newSongs.isEmpty) newSongs = _songsFromJsonList(data['newSongs']);
+      if (dailySongs.isEmpty) dailySongs = _songsFromJsonList(data['daily']);
+      if (followNewSongs.isEmpty) {
+        followNewSongs = _songsFromJsonList(data['followNew']);
+      }
+      if (userPlaylists.isEmpty && data['playlists'] is List) {
+        final pls = <PlaylistSummary>[];
+        for (final e in data['playlists'] as List) {
+          if (e is Map) {
+            try {
+              pls.add(_playlistFromJson(Map<String, dynamic>.from(e)));
+            } catch (_) {}
+          }
+        }
+        if (pls.isNotEmpty) {
+          userPlaylists = pls;
+          final fav = pls.where((p) => p.isFavorite).firstOrNull;
+          if (fav != null) favoriteListId = fav.listId;
+        }
+      }
+      if (rankCharts.isEmpty && data['charts'] is List) {
+        final cs = <RankChartSummary>[];
+        for (final e in data['charts'] as List) {
+          if (e is Map) {
+            try {
+              cs.add(_chartFromJson(Map<String, dynamic>.from(e)));
+            } catch (_) {}
+          }
+        }
+        if (cs.isNotEmpty) rankCharts = cs;
+      }
+      debugPrint(
+        '[melune] home snapshot restored: new=${newSongs.length} '
+        'daily=${dailySongs.length} playlists=${userPlaylists.length} '
+        'charts=${rankCharts.length}',
+      );
+    } catch (e) {
+      debugPrint('[melune] restore home snapshot failed: $e');
+    }
+  }
+
+  bool _homeSnapshotRestored = false;
+
+  /// 页面自己拿到新数据（例如榜单子页拿全了各平台榜单）后可以主动刷一次快照，
+  /// 下次冷启首屏就是这一份。
+  void cacheHomeSnapshot() => _saveHomeSnapshot();
 
   // ==================== 歌单卡封面（首曲封面） ====================
   /// 酷狗列表接口给默认歌单（我喜欢 / 默认收藏）的 pic 其实就是账户头像，
@@ -2888,6 +3064,57 @@ class MeluneAppState extends ChangeNotifier {
   }
 
   /// 给所有自建云端歌单补一次首曲封面（每单只拉 4 首，命中即停）。
+  bool _cloudPlaylistsSyncing = false;
+
+  /// 最近一次云端歌单同步的失败原因（空串=没失败）。给资料库空状态直接显示，
+  /// 免得「0 个歌单」看不出是网络、风控还是登录态问题。
+  String cloudPlaylistSyncError = '';
+
+  /// 云端歌单「兜底同步」：已登录但 userPlaylists 还是空的时候主动再拉一次。
+  ///
+  /// 冷启时 refreshHomeData() 是异步的，资料库页往往先画出来（自建歌单 0 个），
+  /// 看上去就像「账号里有 3 个歌单但没同步」。这里给页面一个可重复调用、可强制的入口：
+  /// - 未登录直接返回；
+  /// - 已有歌单且非强制，不做无谓请求；
+  /// - 请求失败/返回空各重试一次（间隔 400ms / 800ms），并打日志便于真机排查。
+  Future<void> ensureCloudPlaylistsLoaded({bool force = false}) async {
+    if (!isLoggedIn) return;
+    if (!force && userPlaylists.isNotEmpty) return;
+    if (_cloudPlaylistsSyncing) return;
+    _cloudPlaylistsSyncing = true;
+    try {
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          final pls = await KugouApi.instance.getUserPlaylists();
+          if (pls.isNotEmpty) {
+            userPlaylists = pls;
+            cloudPlaylistSyncError = '';
+            final fav = pls.where((p) => p.isFavorite).firstOrNull;
+            if (fav != null) favoriteListId = fav.listId;
+            hydratePlaylistCovers();
+            debugPrint(
+              '[melune] cloud playlists ok n=${pls.length} '
+              'created=${pls.where((p) => !p.isCollected).length} '
+              'collected=${pls.where((p) => p.isCollected).length}',
+            );
+            _saveHomeSnapshot();
+            notifyListeners();
+            return;
+          }
+          cloudPlaylistSyncError = '云端返回空歌单列表（账号 ${account?.nickname ?? ''}）';
+          debugPrint('[melune] cloud playlists empty (attempt=$attempt)');
+        } catch (e) {
+          cloudPlaylistSyncError = '云端歌单请求失败：$e';
+          debugPrint('[melune] cloud playlists failed (attempt=$attempt): $e');
+        }
+        await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
+      }
+      notifyListeners();
+    } finally {
+      _cloudPlaylistsSyncing = false;
+    }
+  }
+
   void hydratePlaylistCovers() {
     for (final pl in userPlaylists) {
       if (pl.isLocalCustom) continue;

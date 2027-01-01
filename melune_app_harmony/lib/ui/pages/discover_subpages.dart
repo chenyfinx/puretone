@@ -78,13 +78,25 @@ class _RankingsListPageState extends State<RankingsListPage> {
       setState(() => _fetched = cached);
       return;
     }
+    // 先用上一次落盘的榜单顶着（首帧就有封面 + 前三首），再去打网络。
+    if (_fetched.isEmpty) {
+      final disk = await MeluneChartService.instance.cachedCharts(_platform);
+      if (!mounted) return;
+      if (disk.isNotEmpty && _fetched.isEmpty) {
+        _byPlatform[_platform] = disk;
+        setState(() => _fetched = disk);
+      }
+    }
     setState(() => _loading = true);
     try {
       final list = await MeluneChartService.instance.charts(_platform);
       if (!mounted) return;
       _byPlatform[_platform] = list;
       if (_platform == 'kugou' && list.isNotEmpty) {
-        MeluneAppScope.of(context).rankCharts = list;
+        final app = MeluneAppScope.of(context);
+        app.rankCharts = list;
+        // 榜单拿全了就刷一次冷启快照，下次进来首屏直接有榜单卡。
+        app.cacheHomeSnapshot();
       }
       setState(() => _fetched = list);
     } finally {

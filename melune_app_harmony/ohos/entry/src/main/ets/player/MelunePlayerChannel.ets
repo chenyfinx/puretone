@@ -140,6 +140,7 @@ export class MelunePlayerChannel {
   private currentAlbum: string = '';
   private liveLyric: string = '';
   private lyricLineCount: number = 0;
+  private lyricEmptyLogAt: number = 0;
   private currentCoverUrl: string = '';
   private favoriteState: boolean = false;
   private cardBridge: MeluneCardBridge | undefined = undefined;
@@ -755,12 +756,17 @@ export class MelunePlayerChannel {
     } else if (durationMs <= 0 && !wasPlaying && startMs > 0) {
       startMs = 0;
     }
+    const prevTitle: string = this.currentTitle;
     this.currentTitle = data.title === undefined ? '' : `${data.title}`;
     this.currentArtist = data.artist === undefined ? '' : `${data.artist}`;
     this.currentAlbum = data.album === undefined ? '' : `${data.album}`;
     this.currentCoverUrl = data.coverUrl === undefined ? '' : `${data.coverUrl}`;
-    this.liveLyric = '';
-    this.lyricShown = '';
+    // 同一首歌从卡片冷启续播：上一句歌词留着，等新的时间轴到来再更新。
+    // 原来这里无条件清空，卡片上那一行歌词会立刻变成空白（看着像「播放中歌词消失」）。
+    if (this.currentTitle !== prevTitle) {
+      this.liveLyric = '';
+      this.lyricShown = '';
+    }
     this.session.updateMetadata(this.currentTitle, this.currentArtist, this.currentAlbum, durationMs);
     this.session.setCoverUrl(this.currentCoverUrl);
     if (this.lyricCapsule) {
@@ -1326,6 +1332,12 @@ export class MelunePlayerChannel {
   /** 按播放进度取当前句（时间轴里的 startMs 是「音频时间」，要减 offset） */
   private pickLyricLine(): void {
     if (this.lyricTexts.length === 0) {
+      // 时间轴没到（Dart 还没取到歌词）：卡片/锁屏那句只能是空，隔 5s 记一行便于定位
+      const nowMs: number = Date.now();
+      if (nowMs - this.lyricEmptyLogAt > 5000) {
+        this.lyricEmptyLogAt = nowMs;
+        hilog.info(0x0D00, TAG, `lyric pick skipped: empty timeline title=${this.currentTitle}`);
+      }
       return;
     }
     const snap: MelunePlaybackSnapshot = this.player.snapshot();
@@ -2404,7 +2416,14 @@ export class MelunePlayerChannel {
         return;
       }
       case 'setLiveLyric': {
-        this.liveLyric = this.strArg(call, 'line', '');
+        const rawLine: string = this.strArg(call, 'line', '');
+        // 空句/纯空白（间奏、纯音乐段、逐字歌词还没到位）不能把上一句抹掉：
+        // 4×4 卡片只有一行歌词位，被清空后就是「播放中歌词整个消失」，看着像掉了。
+        if (rawLine.trim().length === 0) {
+          result.success(true);
+          return;
+        }
+        this.liveLyric = rawLine;
         // 顺手写进系统锁屏歌词（AVMetadata.singleLyricText）
         this.session.setLyricLine(this.liveLyric);
         // 实况窗的卡片第二行 / 胶囊内容就是这一句，跟着逐句滚
@@ -2424,6 +2443,7 @@ export class MelunePlayerChannel {
         if (lines instanceof Array) {
           const arr = lines as Array<Object>;
           this.lyricLineCount = arr.length;
+          hilog.info(0x0D00, TAG, `lyric timeline n=${arr.length} offset=${offsetMs} title=${this.currentTitle}`);
           // 整曲 LRC 文档给系统，锁屏/播控中心按播放进度自己滚
           this.session.setLyricLines(arr, offsetMs);
           // 同一份时间轴自己留一份：锁屏的当前句和实况窗的那一行都要它

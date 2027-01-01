@@ -609,6 +609,21 @@ export class MeluneCardBridge {
 
   private writeFile(name: string, content: string): void {
     const path: string = `${this.ctx.filesDir}/${name}`;
+    const tmpPath: string = `${path}.tmp`;
+    // 先写临时文件再改名：进程被系统杀掉/崩溃时不会留下 0 字节的半截文件。
+    // 状态文件被截断过一次，卡片就读成空态（未在播放、歌词消失、封面没了）。
+    try {
+      const file = fileIo.openSync(tmpPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE
+        | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(file.fd, content);
+      fileIo.closeSync(file);
+      fileIo.renameSync(tmpPath, path);
+      return;
+    } catch (error) {
+      // 改名失败就退回直接覆盖，宁可冒截断风险也别让卡片拿不到数据
+      const err: BusinessError = error as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'atomic write %{public}s failed: %{public}s', name, err.message);
+    }
     try {
       const file = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE
         | fileIo.OpenMode.TRUNC);

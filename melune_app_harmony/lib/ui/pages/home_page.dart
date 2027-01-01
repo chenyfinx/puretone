@@ -57,7 +57,15 @@ class _HomePageState extends State<HomePage> {
     // （refreshHomeData 也会调，这里只是兜住「先画卡、后拿列表」的时序）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      MeluneAppScope.of(context).hydratePlaylistCovers();
+      final app = MeluneAppScope.of(context);
+      app.hydratePlaylistCovers();
+      // 主页四个分区（为你精选 / 最近播放 / 我的歌单 / 关注歌手新作）全部依赖
+      // refreshHomeData 的数据；冷启那次如果失败了，进来再补一次，避免主页一直是空骨架。
+      if (app.isLoggedIn &&
+          app.dailySongs.isEmpty &&
+          app.userPlaylists.isEmpty) {
+        app.refreshHomeData();
+      }
     });
   }
 

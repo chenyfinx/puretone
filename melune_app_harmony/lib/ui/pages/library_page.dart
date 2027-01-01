@@ -48,7 +48,12 @@ class _LibraryPageState extends State<LibraryPage> {
     });
     // 自建歌单卡要显示「歌单内第一首歌」的封面，进来先补一轮（内部去重，可重复调用）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) MeluneAppScope.of(context).hydratePlaylistCovers();
+      if (!mounted) return;
+      final app = MeluneAppScope.of(context);
+      app.hydratePlaylistCovers();
+      // 云端歌单兜底：已登录但列表还是空（冷启 refreshHomeData 还没回来）就再拉一次，
+      // 否则「自建歌单」会一直显示 0 个。
+      app.ensureCloudPlaylistsLoaded();
     });
   }
 
@@ -582,15 +587,50 @@ class _LibraryPageState extends State<LibraryPage> {
                     )
                   else if (activePlaylists.isEmpty)
                     Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 34),
-                      child: Center(
-                        child: Text(
-                          '暂无歌单',
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: ApplePalette.secondaryLabel(context),
+                      padding: const EdgeInsets.symmetric(vertical: 30),
+                      child: Column(
+                        children: [
+                          Icon(
+                            CupertinoIcons.music_albums,
+                            size: 34,
+                            color: ApplePalette.tertiaryLabel(context),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          Text(
+                            app.userPlaylists.isEmpty && app.loadingHome
+                                ? '正在同步云端歌单…'
+                                : '暂无歌单',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: ApplePalette.secondaryLabel(context),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          AppleGlassPillButton(
+                            icon: CupertinoIcons.arrow_clockwise,
+                            label: '重新同步歌单',
+                            height: 36,
+                            onTap: () => app.ensureCloudPlaylistsLoaded(
+                              force: true,
+                            ),
+                          ),
+                          if (app.cloudPlaylistSyncError.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 24,
+                              ),
+                              child: Text(
+                                app.cloudPlaylistSyncError,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: ApplePalette.tertiaryLabel(context),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     )
                   else
