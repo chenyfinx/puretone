@@ -9,7 +9,7 @@ import fs from '@ohos.file.fs';
 import http from '@ohos.net.http';
 
 const TAG: string = 'MeluneSession';
-const BUNDLE: string = 'com.melune.player.v3';
+const BUNDLE: string = 'com.melune.player';
 
 /** 播控中心/锁屏/耳机按键发来的命令，由通道层接到 Dart。 */
 export interface MeluneMediaCommands {

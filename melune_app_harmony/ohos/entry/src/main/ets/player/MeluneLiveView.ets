@@ -5,7 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DOMAIN: number = 0x0D00;
 const TAG: string = 'MeluneLiveView';
-const BUNDLE_NAME: string = 'com.melune.player.v3';
+const BUNDLE_NAME: string = 'com.melune.player';
 
 /** 实况窗 id：由应用自己生成，同一时刻只能有一个 */
 const LIVE_ID: number = 20261230;
@@ -35,9 +35,9 @@ const PAUSE_HOLD_MS: number = 120000;
  * 这里刻意**复用桌面卡片那四个动作名**：卡片的公共事件订阅者已经在 App 里跑着，
  * 实况窗再单独订阅一次会让「下一首」被处理两遍（跳两首）。
  */
-const ACTION_PLAY_PAUSE: string = 'com.melune.player.v3.action.PLAY_PAUSE';
-const ACTION_NEXT: string = 'com.melune.player.v3.action.NEXT';
-const ACTION_PREV: string = 'com.melune.player.v3.action.PREV';
+const ACTION_PLAY_PAUSE: string = 'com.melune.player.action.PLAY_PAUSE';
+const ACTION_NEXT: string = 'com.melune.player.action.NEXT';
+const ACTION_PREV: string = 'com.melune.player.action.PREV';
 
 /**
  * 实况窗（Live View Kit）。

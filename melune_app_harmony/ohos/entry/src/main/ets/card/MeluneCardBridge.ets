@@ -8,10 +8,10 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const DOMAIN: number = 0x0D00;
 const TAG: string = 'MeluneCardBridge';
 
-const ACTION_PLAY_PAUSE: string = 'com.melune.player.v3.action.PLAY_PAUSE';
-const ACTION_NEXT: string = 'com.melune.player.v3.action.NEXT';
-const ACTION_PREV: string = 'com.melune.player.v3.action.PREV';
-const ACTION_FAVORITE: string = 'com.melune.player.v3.action.FAVORITE';
+const ACTION_PLAY_PAUSE: string = 'com.melune.player.action.PLAY_PAUSE';
+const ACTION_NEXT: string = 'com.melune.player.action.NEXT';
+const ACTION_PREV: string = 'com.melune.player.action.PREV';
+const ACTION_FAVORITE: string = 'com.melune.player.action.FAVORITE';
 
 const STATE_FILE: string = 'melune_v3_card_state.json';
 const FORMS_FILE: string = 'melune_v3_card_forms.json';

@@ -452,7 +452,7 @@ export class MeluneSystemChannel {
       'device': deviceInfo.productModel,
       'osVersion': `${deviceInfo.osFullName} (API ${deviceInfo.sdkApiVersion})`,
       'versionName': versionName,
-      'packageName': 'com.melune.player.v3'
+      'packageName': 'com.melune.player'
     };
     result.success(out);
   }
