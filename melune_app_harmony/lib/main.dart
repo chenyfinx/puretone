@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:melune_v3/services/lx/lx_js_engine.dart';
@@ -212,6 +213,16 @@ class _MeluneV3AppState extends State<MeluneV3App> {
   late ThemeData _lightTheme = _buildTheme(_cachedLightSeed, _cachedStyle, Brightness.light);
   late ThemeData _darkTheme = _buildTheme(_cachedDarkSeed, _cachedStyle, Brightness.dark);
 
+  /// 品牌启动页：首帧就铺满屏幕，等 `initialize()` 把首页数据备好后淡出。
+  /// 这样冷启不再出现「深蓝系统图 → 空洞首页 → 内容闪进来」的三段跳。
+  bool _splashVisible = true;
+  bool _splashMounted = true;
+  final Stopwatch _bootClock = Stopwatch();
+  /// 启动图解码完成信号：解码没完就淡出会让启动页只剩一片底色。
+  final Completer<void> _splashArtWarm = Completer<void>();
+  static const Duration _kSplashMin = Duration(milliseconds: 520);
+  static const Duration _kSplashFade = Duration(milliseconds: 380);
+
   /// Builds pure cool-neutral MELUNE v2.9.1 ColorScheme so prism_ui widgets
   /// (FloatingNavigationBar, SegmentedControl, SnapSheet, Switch, Slider) NEVER suffer
   /// brownish/pinkish HCT tint contamination or mismatched gray bottom sheet blocks!
@@ -276,6 +287,13 @@ class _MeluneV3AppState extends State<MeluneV3App> {
   @override
   void initState() {
     super.initState();
+    _bootClock.start();
+    _warmSplashArt();
+    if (!widget.autoInitialize) {
+      // 测试/嵌入式宿主不走初始化，别让启动页一直盖着。
+      _splashVisible = false;
+      _splashMounted = false;
+    }
     _appState.addListener(_onAppStateChanged);
     _lifecycleListener = AppLifecycleListener(
       onPause: () => _appState.persistPlaybackSessionNow(),
@@ -295,9 +313,47 @@ class _MeluneV3AppState extends State<MeluneV3App> {
             if (mounted) setState(() {});
           }
         }));
-        await _appState.initialize();
+        unawaited(_appState.initialize());
+        await _dismissSplash();
       });
     }
+  }
+
+  /// 把启动图先解到 ImageCache 里，Image.asset 命中缓存时首帧就有画面。
+  void _warmSplashArt() {
+    const provider = AssetImage(MeluneSplashScreen.artAsset);
+    final stream = provider.resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    void done() {
+      if (!_splashArtWarm.isCompleted) _splashArtWarm.complete();
+      stream.removeListener(listener);
+    }
+
+    listener = ImageStreamListener(
+      (_, __) => done(),
+      onError: (_, __) {
+        debugPrint('[SPLASH] art decode failed');
+        done();
+      },
+    );
+    stream.addListener(listener);
+  }
+  /// 启动页按固定最小展示时长退出，**不等** initialize()：首页要拉网络，
+  /// 拿它当退出信号会让弱网下启动页挂好几秒。数据照旧在背后补进来。
+  Future<void> _dismissSplash() async {
+    if (!_splashMounted) return;
+    final left = _kSplashMin - _bootClock.elapsed;
+    if (left > Duration.zero) {
+      await Future<void>.delayed(left);
+    }
+    // 图还没解码完就再等一会儿（最多 700ms），别让启动页只剩一片底色。
+    await Future.any(<Future<void>>[
+      _splashArtWarm.future,
+      Future<void>.delayed(const Duration(milliseconds: 700)),
+    ]);
+    if (!mounted) return;
+    MeluneBootProbe.mark('splash_fade');
+    setState(() => _splashVisible = false);
   }
 
   @override
@@ -416,6 +472,21 @@ class _MeluneV3AppState extends State<MeluneV3App> {
                     );
                   },
                 ),
+                if (_splashMounted)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: AnimatedOpacity(
+                        opacity: _splashVisible ? 1 : 0,
+                        duration: _kSplashFade,
+                        curve: Curves.easeInOut,
+                        onEnd: () {
+                          if (_splashVisible || !_splashMounted || !mounted) return;
+                          setState(() => _splashMounted = false);
+                        },
+                        child: const MeluneSplashScreen(),
+                      ),
+                    ),
+                  ),
               ],
             ),
             ),
@@ -491,3 +562,40 @@ class _NativeIntentHostState extends State<_NativeIntentHost> {
 
 
 
+
+/// 品牌启动页画面：图标同色系深蓝渐变 + 白色音符 + 「弥音」字标。
+/// 底色与鸿蒙 startWindowBackground（#0D1237）一致，系统图 → Flutter 首帧无色差。
+class MeluneSplashScreen extends StatelessWidget {
+  const MeluneSplashScreen({super.key});
+
+  static const Color base = Color(0xFF0D1237);
+  static const String artAsset = 'assets/splash/splash.jpg';
+
+  @override
+  Widget build(BuildContext context) {
+    return const ColoredBox(
+      color: base,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _SplashArt(),
+        ],
+      ),
+    );
+  }
+}
+
+class _SplashArt extends StatelessWidget {
+  const _SplashArt();
+
+  @override
+  Widget build(BuildContext context) {
+    return Image(
+      image: const AssetImage(MeluneSplashScreen.artAsset),
+      fit: BoxFit.cover,
+      alignment: Alignment.center,
+      filterQuality: FilterQuality.medium,
+      gaplessPlayback: true,
+    );
+  }
+}
