@@ -7,6 +7,7 @@ import { MeluneSystemChannel } from '../system/MeluneSystemChannel';
 import { MeluneLxRuntime } from '../plugins/MeluneLxRuntime';
 import { MelunePluginRuntime } from '../plugins/MelunePluginRuntime';
 import { MeluneAudioRoute } from '../system/MeluneAudioRoute';
+import { MeluneEngineRef } from '../engine/MeluneEngineRef';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Want } from '@kit.AbilityKit';
 import { AbilityConstant } from '@kit.AbilityKit';
@@ -44,6 +45,8 @@ export default class EntryAbility extends FlutterAbility {
     BootProbe.engineMs = Date.now();
     super.configureFlutterEngine(flutterEngine)
     GeneratedPluginRegistrant.registerWith(flutterEngine)
+    // 系统返回键 / 边缘返回手势要从页面层投递给 Dart 的 Navigator，先把引擎登记起来
+    MeluneEngineRef.attach(flutterEngine);
     // 弥音自己的播放通道：Dart 侧 MeluneNativePlayer 走的就是 com.xhd2005.puretone.v3/player
     try {
       this.playerChannel = new MelunePlayerChannel(flutterEngine, this.context);
@@ -228,6 +231,7 @@ export default class EntryAbility extends FlutterAbility {
   }
 
   onDestroy(): void {
+    MeluneEngineRef.detach();
     const channel = this.playerChannel;
     this.playerChannel = undefined;
     if (channel !== undefined) {

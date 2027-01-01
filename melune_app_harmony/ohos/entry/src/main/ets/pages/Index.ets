@@ -5,6 +5,7 @@ import { webview } from '@kit.ArkWeb';
 import { MeluneLxRuntime } from '../plugins/MeluneLxRuntime';
 import { MelunePluginRuntime } from '../plugins/MelunePluginRuntime';
 import { BootProbe } from '../boot/BootProbe';
+import { MeluneEngineRef } from '../engine/MeluneEngineRef';
 
 let storage = LocalStorage.getShared()
 const EVENT_BACK_PRESS = 'EVENT_BACK_PRESS'
@@ -100,7 +101,16 @@ struct Index {
     .height('100%')
   }
 
+  /**
+   * 系统返回键与左右边缘返回手势都走这里。
+   * 之前只 emit 一个没人监听的 EVENT_BACK_PRESS 就 return true，等于把返回键彻底吞掉：
+   * 播放页关不掉、首页双击退桌面失效。现在交给 Flutter 引擎的 NavigationChannel，
+   * 由 Dart 侧的 Navigator / PopScope 决定「关播放页 / 关浮层 / 退到桌面」。
+   */
   onBackPress(): boolean {
+    if (MeluneEngineRef.popRoute()) {
+      return true
+    }
     this.context.eventHub.emit(EVENT_BACK_PRESS)
     return true
   }

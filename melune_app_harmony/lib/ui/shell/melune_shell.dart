@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:melune_v3/models/music_models.dart';
@@ -335,7 +336,7 @@ class _MeluneShellState extends State<MeluneShell>
                 left: 16,
                 right: 16,
                 bottom: baseDockBottom + dockHeight + 10,
-                child: const MeluneMiniPlayerCard(),
+                child: MeluneMiniPlayerCard(),
               ),
 
             // iOS 27 Native GLSL `GooSurface` Water-Droplet Collision & Split Dock (Explicit ValueKey!)
@@ -344,7 +345,9 @@ class _MeluneShellState extends State<MeluneShell>
               left: 16,
               right: 16,
               bottom: baseDockBottom,
-              child: Center(
+              child: KeyedSubtree(
+                key: const ValueKey('melune_goo_dock_inner'),
+                child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 460),
                   child: LayoutBuilder(
@@ -513,8 +516,10 @@ class _MeluneShellState extends State<MeluneShell>
                     },
                   ),
                 ),
+                ),
               ),
             ),
+
           ],
         ),
       ),
