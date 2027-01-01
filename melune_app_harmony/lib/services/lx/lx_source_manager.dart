@@ -239,7 +239,7 @@ class LxSourceManager extends ChangeNotifier {
     try {
       final code = await rootBundle.loadString(assetPath);
       debugPrint('[LX] bundled load $name len=${code.length}');
-      return addSource(name, code);
+      return await addSource(name, code);
     } catch (e) {
       debugPrint('[LX] bundled load failed $name: $e');
       return (ok: false, message: '内置自检源读取失败：$e');

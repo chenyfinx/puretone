@@ -41,16 +41,207 @@ class MeluneChartService {
       case 'kugou':
         return KugouApi.instance.getRankList();
       case 'netease':
-        return _neteaseCharts;
+        return _neteaseChartsLive();
       case 'qq':
-        return _qqCharts;
+        return _qqChartsLive();
       case 'kuwo':
-        return _kuwoCharts;
+        return _kuwoChartsLive();
       case 'migu':
         return _miguCharts();
       default:
         return const <RankChartSummary>[];
     }
+  }
+
+  /// 封面地址统一升到 https：网易云 picUrl / QQ frontPicUrl 都是 http，
+  /// 鸿蒙默认禁明文，原样塞给 Image 会直接黑图 —— 榜单卡片「没封面」就是这个。
+  static String _https(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return '';
+    if (s.startsWith('//')) return 'https:$s';
+    if (s.startsWith('http://')) return 'https://${s.substring(7)}';
+    return s;
+  }
+
+  /// 网易云：静态表里只有名字，封面和预览曲要去 playlist 详情取。
+  Future<List<RankChartSummary>> _neteaseChartsLive() async {
+    final out = <RankChartSummary>[];
+    for (final c in _neteaseCharts) {
+      var cover = '';
+      var preview = const <String>[];
+      try {
+        final body = await _get(
+          Uri.parse(
+            'https://music.163.com/api/v3/playlist/detail?id=${c.rankId}&n=3&s=0',
+          ),
+          headers: <String, String>{
+            'User-Agent': _ua,
+            'Referer': 'https://music.163.com/',
+            'Cookie': 'appver=8.10.90; os=pc',
+          },
+        );
+        final decoded = _decode(body);
+        final playlist = decoded is Map ? decoded['playlist'] : null;
+        if (playlist is Map) {
+          cover = _https((playlist['coverImgUrl'] ?? '').toString());
+          final tracks = playlist['tracks'];
+          if (tracks is List) {
+            final names = <String>[];
+            for (final t in tracks) {
+              if (t is! Map) continue;
+              final n = (t['name'] ?? '').toString().trim();
+              if (n.isEmpty) continue;
+              final a = _joinedNames(t['ar'] ?? t['artists']);
+              names.add(a.isEmpty ? n : '$a - $n');
+              if (names.length >= 3) break;
+            }
+            preview = names;
+          }
+        }
+      } catch (_) {}
+      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
+    }
+    return out;
+  }
+
+  /// QQ：GetDetail 自带 frontPicUrl/headPicUrl（http），预览曲就是榜内前三。
+  Future<List<RankChartSummary>> _qqChartsLive() async {
+    final out = <RankChartSummary>[];
+    for (final c in _qqCharts) {
+      var cover = '';
+      var preview = const <String>[];
+      try {
+        final payload = <String, dynamic>{
+          'comm': <String, dynamic>{'ct': 24, 'cv': 0},
+          'topList': <String, dynamic>{
+            'module': 'musicToplist.ToplistInfoServer',
+            'method': 'GetDetail',
+            'param': <String, dynamic>{
+              'topId': c.rankId,
+              'offset': 0,
+              'num': 3,
+              'period': '',
+            },
+          },
+        };
+        final body = await _post(
+          Uri.parse('https://u.y.qq.com/cgi-bin/musicu.fcg'),
+          jsonEncode(payload),
+          headers: <String, String>{
+            'User-Agent': _ua,
+            'Referer': 'https://y.qq.com/',
+            'Content-Type': 'application/json',
+          },
+        );
+        final decoded = _decode(body);
+        final node = decoded is Map ? decoded['topList'] : null;
+        final d1 = node is Map ? node['data'] : null;
+        final d2 = d1 is Map ? d1['data'] : null;
+        if (d2 is Map) {
+          cover = _https(
+            (d2['frontPicUrl'] ?? d2['headPicUrl'] ?? d2['mbFrontPicUrl'] ?? '')
+                .toString(),
+          );
+          final list = d2['song'] ?? d2['songInfoList'];
+          if (list is List) {
+            final names = <String>[];
+            for (final s in list) {
+              if (s is! Map) continue;
+              final t = (s['title'] ?? s['name'] ?? '').toString().trim();
+              if (t.isEmpty) continue;
+              final singer = (s['singerName'] ?? '').toString().trim();
+              names.add(singer.isEmpty ? t : '$singer - $t');
+              if (names.length >= 3) break;
+            }
+            preview = names;
+          }
+        }
+      } catch (_) {}
+      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
+    }
+    return out;
+  }
+
+  /// 酷我：榜单接口的 `banginfo.pic2` 才是官方榜海报；
+  /// 曲目行里没有 albumcover 字段，所以别再拿第一首封面糊弄了。
+  Future<List<RankChartSummary>> _kuwoChartsLive() async {
+    final out = <RankChartSummary>[];
+    for (final c in _kuwoCharts) {
+      var cover = '';
+      var preview = const <String>[];
+      try {
+        final body = await _kuwoBody(c.rankId, 3);
+        cover = _kuwoBangPic(body);
+        final songs = _kuwoSongsFromBody(body);
+        if (songs.isNotEmpty) {
+          // pic2 是 2013 年的老海报（180px），糊在卡片上很难看；
+          // 优先用榜内第一首的专辑封面（网易云搜同名曲取 picUrl），拿不到再用老海报。
+          final art = await _neteaseSearchCover(
+            '${songs.first.artist} ${songs.first.title}',
+          );
+          if (art.isNotEmpty) cover = art;
+          preview = songs
+              .map((s) => s.artist.isEmpty ? s.title : '${s.artist} - ${s.title}')
+              .take(3)
+              .toList();
+        }
+      } catch (_) {}
+      out.add(c.copyWith(coverUrl: cover, previewSongs: preview));
+    }
+    return out;
+  }
+
+  /// 网易云搜一首歌，取它的专辑封面（https）。拿不到就返回空串。
+  Future<String> _neteaseSearchCover(String keyword) async {
+    final kw = keyword.trim();
+    if (kw.isEmpty) return '';
+    try {
+      final body = await _get(
+        Uri.parse(
+          // 老 /api/search/get 不返 picUrl，必须走 cloudsearch，字段在 al.picUrl
+          'https://music.163.com/api/cloudsearch/pc?s=${Uri.encodeQueryComponent(kw)}'
+          '&type=1&limit=1&offset=0',
+        ),
+        headers: <String, String>{
+          'User-Agent': _ua,
+          'Referer': 'https://music.163.com/',
+          'Cookie': 'appver=8.10.90; os=pc',
+        },
+      );
+      final decoded = _decode(body);
+      final result = decoded is Map ? decoded['result'] : null;
+      final songs = result is Map ? result['songs'] : null;
+      if (songs is List && songs.isNotEmpty) {
+        final first = songs.first;
+        if (first is Map) {
+          final al = first['al'];
+          if (al is Map) {
+            final pic = (al['picUrl'] ?? '').toString();
+            if (pic.isNotEmpty) return _https(pic);
+          }
+          final album = first['album'];
+          if (album is Map) {
+            return _https((album['picUrl'] ?? '').toString());
+          }
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  /// 从榜单响应里抠 `banginfo` 的海报地址（pic2 优先，pic 兜底）。
+  /// 注意 banginfo 里有嵌套的 `'phase':{}`，不能整段当扁平对象匹配，直接按字段抓。
+  static String _kuwoBangPic(String body) {
+    if (body.isEmpty) return '';
+    var pic = _kuwoField(body, 'pic2');
+    if (pic.isEmpty) {
+      final head = body.contains('musiclist')
+          ? body.substring(0, body.indexOf('musiclist'))
+          : body;
+      pic = _kuwoField(head, 'pic');
+    }
+    // kwcdn 域名没开 https，同路径在 img*.kuwo.cn 上可用（实测 200、同字节），换域名再升级。
+    return _https(pic.replaceAll('.kwcdn.kuwo.cn', '.kuwo.cn'));
   }
 
   Future<List<Song>> tracks(
@@ -151,7 +342,7 @@ class MeluneChartService {
           artist: artist.isEmpty ? '未知歌手' : artist,
           album: albumName,
           durationSec: durMs > 1000 ? durMs ~/ 1000 : durMs,
-          coverUrl: cover,
+          coverUrl: _https(cover),
           sourcePlatform: '网易云',
         ),
       );
@@ -264,9 +455,12 @@ class MeluneChartService {
           artist: singer.isEmpty ? '未知歌手' : singer,
           album: albumName,
           durationSec: dur,
-          coverUrl: albumMid.isEmpty
-              ? ''
-              : 'https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg',
+          // 榜内曲目自带 cover（https），只有老结构才需要拿 albumMid 拼
+          coverUrl: _https((raw['cover'] ?? '').toString()).isNotEmpty
+              ? _https((raw['cover'] ?? '').toString())
+              : (albumMid.isEmpty
+                  ? ''
+                  : 'https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg'),
           sourcePlatform: 'QQ音乐',
         ),
       );
@@ -330,12 +524,22 @@ class MeluneChartService {
   ];
 
   Future<List<Song>> _kuwoTracks(int bangId, int limit) async {
-    final uri = Uri.parse(
-      'http://kbangserver.kuwo.cn/ksong.s?f=json&type=bang&data=content'
-      '&bangid=$bangId&pn=0&rn=$limit&show_copyright_off=0',
-    );
-    final body = await _get(uri, headers: <String, String>{'User-Agent': _ua});
+    final body = await _kuwoBody(bangId, limit);
     if (body.isEmpty) return const <Song>[];
+    return _kuwoSongsFromBody(body);
+  }
+
+  Future<String> _kuwoBody(int bangId, int limit) {
+    return _get(
+      Uri.parse(
+        'http://kbangserver.kuwo.cn/ksong.s?f=json&type=bang&data=content'
+        '&bangid=$bangId&pn=0&rn=$limit&show_copyright_off=0',
+      ),
+      headers: <String, String>{'User-Agent': _ua},
+    );
+  }
+
+  List<Song> _kuwoSongsFromBody(String body) {
     final out = <Song>[];
     final itemRe = RegExp(r'\{[^{}]*\}');
     for (final m in itemRe.allMatches(body)) {
@@ -359,7 +563,7 @@ class MeluneChartService {
           durationSec: dur,
           coverUrl: cover.isEmpty
               ? ''
-              : cover.replaceFirst('http://', 'https://'),
+              : _https(cover.replaceAll('.kwcdn.kuwo.cn', '.kuwo.cn')),
           sourcePlatform: '酷我',
         ),
       );

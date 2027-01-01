@@ -536,6 +536,25 @@ class RankChartSummary {
 
   /// 榜单归属平台：kugou / netease / qq / kuwo。详情页与取曲都按它分流。
   final String platform;
+
+  RankChartSummary copyWith({
+    String? intro,
+    String? updateFrequency,
+    String? coverUrl,
+    String? zone,
+    List<String>? previewSongs,
+  }) {
+    return RankChartSummary(
+      rankId: rankId,
+      name: name,
+      intro: intro ?? this.intro,
+      updateFrequency: updateFrequency ?? this.updateFrequency,
+      coverUrl: coverUrl ?? this.coverUrl,
+      zone: zone ?? this.zone,
+      previewSongs: previewSongs ?? this.previewSongs,
+      platform: platform,
+    );
+  }
 }
 
 @immutable

@@ -11,7 +11,6 @@ import 'package:melune_v3/services/lyrics/multi_lyric_service.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/palette/cover_palette_extractor.dart';
 import 'package:melune_v3/services/palette/vyrbe_palette.dart';
-import 'package:melune_v3/services/lx/lx_js_engine.dart';
 import 'package:melune_v3/services/lx/lx_source_manager.dart';
 import 'package:melune_v3/services/plugins/melune_plugin_hub.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
@@ -2992,7 +2991,6 @@ class MeluneAppState extends ChangeNotifier {
   }
 
   /// 今日已被换走/已展示过的曲目 hash（只在内存里，重启后重置）。
-  final Set<String> _dailyServedKeys = <String>{};
   bool refreshDailyBusy = false;
 
   /// 真正的「换一批」。
@@ -3397,6 +3395,7 @@ class MeluneAppState extends ChangeNotifier {
       startPositionMs: resumePos,
       autoPlay: true,
       headers: st.headers,
+      hashHint: await _nativeHashHint(song),
     );
     if (seq == _trackSeq && lyrics.lines.isNotEmpty) {
       unawaited(
@@ -3476,6 +3475,22 @@ class MeluneAppState extends ChangeNotifier {
       return;
     }
     notifyListeners();
+  }
+
+  /// 试听片段的真实时长：酷狗的截断地址里带字节数（.../yp/p_0_960157/...），
+  /// 按文件里的 qu 码率折算；解析不到就按酷狗统一的 60 秒试听算。
+  int _trialDurationMs(String url) {
+    final m = RegExp(r'/p_0_(\d+)/').firstMatch(url);
+    if (m != null) {
+      final bytes = int.tryParse(m.group(1) ?? '');
+      if (bytes != null && bytes > 0) {
+        final kbpsMatch = RegExp(r'_qu(\d+)_').firstMatch(url);
+        final kbps = int.tryParse(kbpsMatch?.group(1) ?? '') ?? 128;
+        final ms = (bytes * 8 / (kbps * 1000) * 1000).round();
+        if (ms > 5000) return ms;
+      }
+    }
+    return 60000;
   }
 
   Future<ResolvedPlayStream?> _resolvePlayableStream(
@@ -3587,6 +3602,19 @@ class MeluneAppState extends ChangeNotifier {
     return hit?.hash ?? '';
   }
 
+  /// 交给原生的稳定 hash（成品缓存 + 下一首预热都用它当身份）：
+  /// 本曲自带 hash 直接用；跨平台榜单曲目（QQ/网易/汽水）按同名匹配补一个。
+  /// 命中 [_chartMatchCache] 后是纯内存开销，未命中才发一次酷狗搜索。
+  Future<String> _nativeHashHint(Song song) async {
+    if (song.hash.isNotEmpty || song.isLiveStream) return '';
+    if (song.normalizedMatchKey.isEmpty) return '';
+    try {
+      return await _kugouHashHint(song);
+    } catch (_) {
+      return '';
+    }
+  }
+
   /// 按「歌名 + 歌手」在酷狗里找同一首歌（带 hash），找不到返回 null。
   Future<Song?> _matchKugouSong(Song song) async {
     final key = song.normalizedMatchKey;
@@ -3663,10 +3691,22 @@ class MeluneAppState extends ChangeNotifier {
     return s.trim();
   }
 
+  /// 下一首预热总开关（r139 起关闭）。
+  ///
+  /// 下线原因：预热只烘 45s 头段，切歌时直接拿这份头段起播，等到头段放完 AVPlayer 报 completed，
+  /// Dart 收到 ended 立刻切下一首 —— 表现就是「歌没播完就进下一首，过渡极其生硬」。
+  /// 现在每首歌都完播，切歌顺滑交给设置里的「双 Deck 智能切歌过渡」（淡入 + 过渡时长）。
+  /// 下一首预加载开关（r140 重新打开）。
+  /// r139 下线的原因是「预热只烘 45s 头段，却拿它直接起播」—— 短文件放完就 ended，看着像没播完跳歌。
+  /// 现在原生侧预热会把整首成品补齐再算就位，短源直接不烘，于是可以放心开：
+  /// 切歌时命中整首成品 → 一次 load 直接出声，不再现场等头段渲染，这就是「过渡慢」的主因。
+  static bool _prefetchUpcomingEnabled = true;
+
   /// Concurrently pre-resolves up to the next 2 tracks (including hashless plugin tracks)
   /// and pushes them to native ExoPlayer Media3 queue + SimpleCache pre-cacher so background
   /// & screen-off playback transitions gaplessly without stalling (Fixes #131).
   Future<bool> _prefetchUpcomingTracks(int seq) async {
+    if (!_prefetchUpcomingEnabled) return false;
     if (queue.length <= 1 || playMode == PlayMode.repeatOne) return false;
     final candidates = <({int queueIndex, Song song})>[];
     final seenIds = <String>{if (currentSong != null) currentSong!.id};
@@ -3699,14 +3739,18 @@ class MeluneAppState extends ChangeNotifier {
             ...?c.song.streamHeaders,
             ...?st.headers,
           };
+          // 预热也要稳定身份：跨平台曲目补一个同名匹配 hash，否则 cacheKey 为空、
+          // 原生 runPrefetch 直接跳过（`upcoming n=2 first=` 是空）。
+          final hint = await _nativeHashHint(c.song);
+          final stable = c.song.hash.isNotEmpty ? c.song.hash : hint;
           return <String, dynamic>{
             'url': st.url,
             'queueIndex': c.queueIndex,
-            'cacheKey': c.song.hash.isNotEmpty && !c.song.isLiveStream
-                ? 'kg_${c.song.hash.toLowerCase()}'
+            'cacheKey': stable.isNotEmpty
+                ? 'kg_${stable.toLowerCase()}'
                 : (c.song.isPluginSource ? 'pl_${c.song.id}' : null),
             'songId': c.song.id,
-            'hash': c.song.hash,
+            'hash': stable,
             'albumId': c.song.albumId ?? '',
             'mixSongId': c.song.mixSongId ?? 0,
             if (mergedHeaders.isNotEmpty) 'headers': mergedHeaders,
@@ -3730,11 +3774,13 @@ class MeluneAppState extends ChangeNotifier {
     return true;
   }
 
-  Future<void> playAtIndex(int idx, {int startPositionMs = 0, bool autoPlay = true}) async {
+  Future<void> playAtIndex(int idx, {int startPositionMs = 0, bool autoPlay = true, bool fromAutoAdvance = false}) async {
     if (idx < 0 || idx >= queue.length) return;
     final song = queue[idx];
-    final shouldCrossfade = !_needsColdResumeLoad &&
-        isPlaying &&
+    // 自动接下一首（上一首真的播完了）也要走双 Deck 过渡：以前这里要求 isPlaying，
+    // 而 ended 那一刻 isPlaying 已经是 false，于是自动切歌永远不走过渡 → 硬切。
+    final shouldCrossfade = (isPlaying || fromAutoAdvance) &&
+        !_needsColdResumeLoad &&
         startPositionMs == 0 &&
         autoPlay &&
         transitionMode != 'off';
@@ -3790,16 +3836,30 @@ class MeluneAppState extends ChangeNotifier {
     activeStreamIsTrial = resolved.isTrial;
     activeStreamSourceLabel = resolved.sourceLabel ?? '';
     if (resolved.durationMs > 0) durationMs = resolved.durationMs;
+    var trialMs = 0;
     if (resolved.isTrial) {
+      // 试听片段只有 60 秒音频（酷狗返回的是 p_0_xxx 截断文件），
+      // 进度条再按整首时长画，就会在 1:00 处一下跳到 3:48 —— 看着像「没播完就跳下一首」。
+      trialMs = _trialDurationMs(resolved.url);
+      if (trialMs > 0 && (durationMs <= 0 || durationMs > trialMs)) durationMs = trialMs;
       showToast('当前为试听片段，登录 VIP 账号或点 ··· 换源畅听完整版');
     }
 
+    final nativeHashHint = await _nativeHashHint(song);
     if (shouldCrossfade) {
+      // 过渡时长必须真的按设置走：以前 fade/rhythm/natural 分别被 clamp 到 3.5s / 2.8s / 2.6s，
+      // 于是设置里选 4.0s、6.0s 完全没反应 —— 「deck 智能切歌过渡没生效」就是这个钳位。
+      final wantDur = transitionDurationMs > 0 ? transitionDurationMs : 2500;
+      // 现在原生侧是真双 deck 重叠（旧曲尾淡出 / 新曲头淡入同时进行），手动切歌不再有「等淡入」的
+      // 空档感，但也不需要拉满 6 秒：手动要的是「立刻换过去、接得住」，给个短重叠就够。
+      // 自动接歌（上一首真的播完）才按设置里的重叠时长走，越长越像电台过渡。
       final manualFadeMs = switch (transitionMode) {
-        'gapless' => 550,
-        'fade' => transitionDurationMs.clamp(750, 3500),
-        'rhythm' => transitionDurationMs.clamp(700, 2800),
-        _ => transitionDurationMs.clamp(650, 2600),
+        // 无缝衔接：既然选了无缝，就把重叠压到最短，不跟重叠时长滑杆走
+        'gapless' => fromAutoAdvance ? 450 : 140,
+        // 手动切歌要「一按就到」：重叠只做 160–280ms 的交接垫，绝对不能跟着设置里的
+        // 1.5–6.0 秒走，否则按下一首之后还得糊一秒多才听清新歌（就是「过渡更长、不无缝」）。
+        // 设置里的时长只对自动接歌（上一首真的播完）生效。
+        _ => fromAutoAdvance ? wantDur.clamp(600, 6000) : wantDur.clamp(140, 200),
       };
       await MeluneNativePlayer.instance.loadTrackWithCrossfade(
         url: resolved.url,
@@ -3809,6 +3869,8 @@ class MeluneAppState extends ChangeNotifier {
         fadeDurationMs: manualFadeMs,
         autoPlay: autoPlay,
         headers: resolved.headers,
+        hashHint: nativeHashHint,
+        durationOverrideMs: trialMs,
       );
     } else {
       await MeluneNativePlayer.instance.loadAndPlay(
@@ -3819,6 +3881,8 @@ class MeluneAppState extends ChangeNotifier {
         startPositionMs: startPositionMs,
         autoPlay: autoPlay,
         headers: resolved.headers,
+        hashHint: nativeHashHint,
+        durationOverrideMs: trialMs,
       );
     }
     if (seq != _trackSeq) return;
@@ -3891,6 +3955,10 @@ class MeluneAppState extends ChangeNotifier {
       activeSongAvailableQualities = resolved.availableQualities;
     }
     activeStreamIsTrial = resolved.isTrial;
+    if (resolved.isTrial) {
+      final trialMs = _trialDurationMs(resolved.url);
+      if (trialMs > 0 && (durationMs <= 0 || durationMs > trialMs)) durationMs = trialMs;
+    }
     await MeluneNativePlayer.instance.loadAndPlay(
       url: resolved.url,
       song: song,
@@ -3899,6 +3967,7 @@ class MeluneAppState extends ChangeNotifier {
       startPositionMs: resumePos,
       autoPlay: wasPlaying,
       headers: resolved.headers,
+      hashHint: await _nativeHashHint(song),
     );
     isPlaying = wasPlaying;
     _lastSampleAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -4082,12 +4151,12 @@ class MeluneAppState extends ChangeNotifier {
     return (currentIndex + 1) % queue.length;
   }
 
-  Future<void> nextTrack() async {
+  Future<void> nextTrack({bool fromAutoAdvance = false}) async {
     if (queue.isEmpty) return;
-    MeluneNativeSystem.instance.haptic('light');
+    if (!fromAutoAdvance) MeluneNativeSystem.instance.haptic('light');
     final nextIdx = resolveNextTrackIndex();
     if (nextIdx >= 0) {
-      await playAtIndex(nextIdx);
+      await playAtIndex(nextIdx, fromAutoAdvance: fromAutoAdvance);
     }
   }
 
@@ -4330,7 +4399,7 @@ class MeluneAppState extends ChangeNotifier {
             } else if (playMode == PlayMode.repeatOne) {
               unawaited(seekTo(0).then((_) => MeluneNativePlayer.instance.play()));
             } else {
-              unawaited(nextTrack());
+              unawaited(nextTrack(fromAutoAdvance: true));
             }
           }
           break;

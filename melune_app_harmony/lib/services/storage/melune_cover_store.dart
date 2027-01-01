@@ -44,8 +44,8 @@ class MeluneCoverStore extends ChangeNotifier {
   String debugStats() =>
       'budget=$_budget index=${_index.length} pending=${_pending.length} '
       'failed=${_failed.length} active=$_active queue=${_queue.length} loaded=$_loaded '
-      'calls=$debugCalls noCover=${debugBlockedHasCover} budgetCut=$debugBlockedBudget '
-      'seen=${debugBlockedSeen} noKey=${debugBlockedNoKey}';
+      'calls=$debugCalls noCover=$debugBlockedHasCover budgetCut=$debugBlockedBudget '
+      'seen=$debugBlockedSeen noKey=$debugBlockedNoKey';
 
   Future<void> _ensureLoaded() {
     if (_loaded) return Future<void>.value();
@@ -110,6 +110,15 @@ class MeluneCoverStore extends ChangeNotifier {
       if (own.startsWith('file://') || own.startsWith('/')) {
         // 自带的是本地路径但文件已不在（换机/删图），当成没有，走联网兜底。
         if (_localFileAlive(own)) return own;
+      } else if (own.startsWith('http://')) {
+        // 明文 http 在鸿蒙上直接被拒（网易云 picUrl、QQ frontPicUrl 都是 http），
+        // 统一升到 https，别让它变成空封面。
+        // 酷我 kwcdn 域名没开 https，但同路径在 img*.kuwo.cn 上可用，先换域名。
+        var s = own.substring(7);
+        if (s.contains('kwcdn.kuwo.cn')) {
+          s = s.replaceAll('.kwcdn.kuwo.cn', '.kuwo.cn');
+        }
+        return 'https://$s';
       } else if (own.startsWith('http')) {
         return own;
       } else if (own.contains('.') && own.contains('/')) {

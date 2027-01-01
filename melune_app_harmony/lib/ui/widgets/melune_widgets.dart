@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:melune_v3/ui/widgets/melune_network_image.dart';
 import 'package:flutter/widgets.dart';
 import 'package:melune_v3/ui/apple/apple_icons.dart';

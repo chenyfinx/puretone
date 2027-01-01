@@ -68,6 +68,25 @@ interface PreparedBake {
   key: string;
   dst: string;
   src: string;
+  /** 这首的时长：命中时用它核对「文件里真的有整首音频」，短了就不许拿它起播 */
+  durationMs: number;
+}
+
+/** 事件结构瘦身版：只用来判 type / ended / isPlaying，字段缺省都当 false */
+interface PlayerEventLite {
+  type?: string;
+  ended?: boolean;
+  isPlaying?: boolean;
+  /** timeUpdate 里的时长：头段成品要按曲目时长上报，进度条和歌词才不会只走到 45s */
+  durationMs?: number;
+  /** 事件是哪一路 deck 发出来的：交叉淡化期间要丢掉旧 deck 的进度/状态 */
+  trackSeq?: number;
+}
+
+/** 起播结果：ok + 实际走的通道（cached/crossfade/deck，用来打 diag 判读） */
+interface StartOutcome {
+  ok: boolean;
+  via: string;
 }
 
 const LAST_STREAM_FILE: string = 'melune_v3_last_stream.json';
@@ -105,6 +124,13 @@ export class MelunePlayerChannel {
   private engine: FlutterEngine;
   private ctx: common.UIAbilityContext;
   private player: MeluneAudioPlayer = new MeluneAudioPlayer();
+  /**
+   * 第二路 deck：真正的「双 Deck」交叉淡化必须是两个 AVPlayer 同时出声 +
+   * 两路音量反向自动化（旧曲尾淡出 / 新曲头淡入）。以前只有一路，只能做新曲淡入。
+   */
+  private playerB: MeluneAudioPlayer = new MeluneAudioPlayer();
+  /** 交叉淡化的音量推子 */
+  private xfTimer: number = -1;
   private session: MelunePlaybackSession = new MelunePlaybackSession();
   private sink: EventSink | undefined = undefined;
   private methodChannel: MethodChannel | undefined = undefined;
@@ -203,6 +229,26 @@ export class MelunePlayerChannel {
    */
   private staleAskedKey: string = '';
   private staleAskedAt: number = 0;
+  /**
+   * 「下一首预热」总开关（r139 起关闭）。
+   *
+   * 为什么下线：预热只烘 45s 头段，切歌时直接拿这份头段文件起播（`fast start via=prefetch`），
+   * 而整首补齐是往同一个文件里追加，正在放的那个 AVPlayer 实例并不会看到新加的长度 ——
+   * 于是每首歌放到 45s 就被判 completed，Dart 收到 ended 直接跳下一首：
+   * 用户听到的就是「没播完就切、过渡极其生硬」。预热省下的那几百毫秒不值得这个代价。
+   * 现在改成：起播前现场渲头段（prebakeThenPlay），放到头段末尾用「续播」接上整首。
+   */
+  private prefetchUpcomingEnabled: boolean = true;
+  /** 播放器音量目标值（淡入时从一个低值推上来，用户手动调音量要以这个为准） */
+  private volumeLevel: number = 1;
+  private fadeTimer: number = -1;
+  /** 已经给哪一首做过「头段到头 → 续播」，同一首只做一次，防止死循环 */
+  private headContinuationSeq: number = -1;
+  private continuingHead: boolean = false;
+  /** 下一次播放态变 true 时要做的淡入时长（双 Deck 过渡用，0 = 不做） */
+  private pendingFadeMs: number = 0;
+  /** 哪一首的本地音源明显短于整首（试听/半截下载）：这一首只能原声放完，不许拿它烘成品 */
+  private shortSrcSeq: number = -1;
 
   constructor(engine: FlutterEngine, ctx: common.UIAbilityContext) {
     this.engine = engine;
@@ -214,7 +260,10 @@ export class MelunePlayerChannel {
     this.liveView.purgeResidual();
     const messenger = this.engine.getDartExecutor().getBinaryMessenger();
     this.player.setEmitter((event: Object) => {
-      this.onPlayerEvent(event);
+      this.onDeckEvent(event);
+    });
+    this.playerB.setEmitter((event: Object) => {
+      this.onDeckEvent(event);
     });
 
     const handler: MethodCallHandler = {
@@ -563,6 +612,12 @@ export class MelunePlayerChannel {
     try {
       const stat: fileIo.Stat = fileIo.statSync(entry.path);
       if (stat.size > 1024 && stat.size === entry.size) {
+        if (this.fxSrcTooSmall(stat.size)) {
+          // 索引里的源是「试听片段/半截下载」：拿它烘成品，成品就只有那么长，
+          // 放的时候必然提前结束（以前就是这么串到下一首的）。这里直接判未命中，重新下。
+          this.diag(`fxsrc short ${this.baseName(entry.path)} ${stat.size}B exp=${this.trackDurationMs}ms -> refetch`);
+          return '';
+        }
         return entry.path;
       }
     } catch (e) {
@@ -577,6 +632,11 @@ export class MelunePlayerChannel {
     }
     try {
       const stat: fileIo.Stat = fileIo.statSync(path);
+      if (this.fxSrcTooSmall(stat.size)) {
+        // 试听片段/半截下载不进索引：进去一次，这首歌以后每次都会被它拖短
+        this.diag(`fxsrc skip small ${stat.size}B exp=${this.trackDurationMs}ms`);
+        return;
+      }
       let map: Record<string, FxSrcEntry> = this.readFxSrcMap();
       map[key] = { path: path, size: stat.size, ts: Date.now() } as FxSrcEntry;
       // 只留最近 40 条，避免索引无限长
@@ -810,7 +870,113 @@ export class MelunePlayerChannel {
     }
   }
 
+  /**
+   * 两路 deck 共用的事件入口：交叉淡化期间旧 deck 还在出声，但它的进度、播放态、
+   * 「播完」都不能串到新曲上（否则 Dart 会拿旧曲的 ended 再跳一首）。
+   */
+  private onDeckEvent(event: Object): void {
+    const ev = event as PlayerEventLite;
+    const seq = ev.trackSeq === undefined ? -1 : ev.trackSeq;
+    if (seq >= 0 && seq !== this.trackSeqCur) {
+      return;
+    }
+    this.onPlayerEvent(event);
+  }
+
+  /**
+   * 真正的双 Deck 交叉淡化：新曲进 B deck 从 0 音量起播，A deck 同时把音量推到 0，
+   * 两端重叠 fadeMs 毫秒；重叠结束后释放 A，把 B 提为当前 deck。
+   * A 还在原位置继续放（不做提前 cut），所以「每首必须播完」这条也守住了。
+   */
+  private async crossfadeInto(path: string, headers: Record<string, string>, trackSeq: number,
+    fadeMs: number): Promise<boolean> {
+    if (this.xfTimer !== -1) {
+      clearInterval(this.xfTimer);
+      this.xfTimer = -1;
+    }
+    // 已经在做真重叠了，就别再让单 deck 的淡入推子插一脚
+    this.pendingFadeMs = 0;
+    const level = this.volumeLevel > 0 ? this.volumeLevel : 1;
+    const oldDeck = this.player;
+    this.playerB.setVolume(0);
+    const t0 = Date.now();
+    const okB = await this.playerB.load(path, headers, 0, true, trackSeq);
+    if (!okB) {
+      this.diag(`crossfade b-fail ${Date.now() - t0}ms -> hard swap`);
+      return false;
+    }
+    this.diag(`crossfade b-ready ${Date.now() - t0}ms fade=${fadeMs}ms`);
+    // 新曲一上来就要听得见：0 音量起播再慢慢爬，前 200ms 只听到旧曲在衰减，听感就是
+    // 「按了下一首却没动、过渡还拖长了」。这里让 B 一开声就带 0.55 的底，再爬到 1。
+    const B_BASE = 0.55;
+    try {
+      this.playerB.setVolume(level * B_BASE);
+    } catch (e) {
+      hilog.warn(0x0D00, TAG, 'crossfade base volume failed');
+    }
+    const steps = Math.max(5, Math.round(fadeMs / 50));
+    const stepMs = Math.max(20, Math.round(fadeMs / steps));
+    let i = 0;
+    this.xfTimer = setInterval(() => {
+      i += 1;
+      const t = i >= steps ? 1 : i / steps;
+      try {
+        oldDeck.setVolume(level * (1 - t));
+      } catch (e) {
+        hilog.warn(0x0D00, TAG, 'crossfade old volume failed');
+      }
+      try {
+        this.playerB.setVolume(level * (B_BASE + (1 - B_BASE) * t));
+      } catch (e) {
+        hilog.warn(0x0D00, TAG, 'crossfade new volume failed');
+      }
+      if (i >= steps) {
+        if (this.xfTimer !== -1) {
+          clearInterval(this.xfTimer);
+          this.xfTimer = -1;
+        }
+        // 交棒：B 变成当前 deck，A 释放（它的 release 事件 seq 对不上会被路由丢掉）
+        this.player = this.playerB;
+        this.playerB = oldDeck;
+        this.player.setVolume(level);
+        this.playerB.release();
+        this.diag(`crossfade done ${fadeMs}ms -> new deck`);
+      }
+    }, stepMs);
+    return true;
+  }
+
+  /**
+   * 起播入口：能重叠就真重叠（第二路 deck），否则退回单 deck 换源 + 淡入。
+   * 重叠条件：音量时长够用、新曲从头上播、当前这首真的在响（暂停态切歌没必要重叠）。
+   */
+  private async startDeck(path: string, headers: Record<string, string>, startPositionMs: number,
+    autoPlay: boolean, trackSeq: number, fadeMs: number): Promise<StartOutcome> {
+    const canOverlap = fadeMs >= 120 && autoPlay && startPositionMs <= 800
+      && this.player.hasSource() && this.player.isPlaying();
+    if (canOverlap) {
+      const ok = await this.crossfadeInto(path, headers, trackSeq, fadeMs);
+      if (ok) {
+        const done: StartOutcome = { ok: true, via: 'crossfade' };
+        return done;
+      }
+    }
+    const ok = await this.player.load(path, headers, startPositionMs, autoPlay, trackSeq);
+    const plain: StartOutcome = { ok: ok, via: 'deck' };
+    return plain;
+  }
+
   private onPlayerEvent(event: Object): void {
+    // 头段播放到头 ≠ 整首歌结束：这里先把这种「假 ended」吃掉，Dart 就不会跳下一首
+    if (this.absorbTruncatedEnd(event)) {
+      return;
+    }
+    if (this.pendingFadeMs > 0 && this.eventIsPlaying(event)) {
+      const ms = this.pendingFadeMs;
+      this.pendingFadeMs = 0;
+      this.startFadeIn(ms);
+    }
+    this.patchTruncatedDuration(event);
     this.emit(event);
     const snap = this.player.snapshot();
     this.syncSession(snap);
@@ -826,11 +992,279 @@ export class MelunePlayerChannel {
     }
   }
 
+  /**
+   * 头段成品在播放器眼里只有 45s，直接上报会让进度条/总时长只走到 45s（歌词也停在那）。
+   * 这种情况按曲目真实时长上报，播到头再由 continueHeadPlayback 接上整首。
+   */
+  private patchTruncatedDuration(event: Object): void {
+    const ev = event as PlayerEventLite;
+    if (ev.type !== 'timeUpdate') {
+      return;
+    }
+    const expected = this.trackDurationMs;
+    if (expected <= 0) {
+      return;
+    }
+    if (this.bakedPath.length === 0 || this.bakedPath !== this.playingPath) {
+      return;
+    }
+    const d = ev.durationMs === undefined ? 0 : ev.durationMs;
+    if (d > 0 && d < expected - 5000) {
+      ev.durationMs = expected;
+    }
+  }
+
+  /** 会话/锁屏用同一套时长口径，别让锁屏进度条只认头段那 45s */
+  private effectiveDuration(actual: number): number {
+    const expected = this.trackDurationMs;
+    if (expected > 0 && actual > 0 && actual < expected - 5000
+      && this.bakedPath.length > 0 && this.bakedPath === this.playingPath) {
+      return expected;
+    }
+    return actual;
+  }
+
+  /** 文件字节数（读不到返回 0） */
+  private fileSize(path: string): number {
+    try {
+      return fileIo.statSync(path).size;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  /** 读 WAV 头 + 实际字节数算时长（毫秒）。头里声明的长度可能是「整首」，字节才是真的。 */
+  private wavDurationMs(path: string): number {
+    try {
+      const stat: fileIo.Stat = fileIo.statSync(path);
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(44);
+      fileIo.readSync(file.fd, buf);
+      fileIo.closeSync(file);
+      const view = new DataView(buf);
+      const byteRate = view.getUint32(28, true);
+      const bytes = stat.size - 44;
+      if (byteRate <= 0 || bytes <= 0) {
+        return 0;
+      }
+      return Math.round(bytes / byteRate * 1000);
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  /** 这份成品是不是「整首」：头段成品、半途中断的补齐都会被判成 false */
+  private bakedCoversWhole(path: string): boolean {
+    return this.coversWholeFor(path, this.trackDurationMs);
+  }
+
+  /** 这份成品里是否真的有 expectedMs 那么长的音频（按实际字节算，不信 WAV 头声明） */
+  private coversWholeFor(path: string, expectedMs: number): boolean {
+    const dur = this.wavDurationMs(path);
+    if (dur <= 0) {
+      return false;
+    }
+    if (expectedMs <= 0) {
+      return true;
+    }
+    return dur >= expectedMs - 3000;
+  }
+
+  /** 下载下来的源是不是明显短于曲目时长（按 ≥64kbps 估最小字节数，试听片段一定过不了） */
+  private fxSrcTooSmall(size: number): boolean {
+    const expected = this.trackDurationMs;
+    if (expected <= 0 || size <= 0) {
+      return false;
+    }
+    const need = Math.round(expected / 1000 * 8000);
+    return size < need;
+  }
+
+  /** 事件是不是「播放态变 true」 */
+  private eventIsPlaying(event: Object): boolean {
+    const ev = event as PlayerEventLite;
+    if (ev.type !== 'stateChange') {
+      return false;
+    }
+    return ev.isPlaying === true && ev.ended !== true;
+  }
+
+  /**
+   * 吃掉「头段播到头」的假 ended。
+   *
+   * 音效开着时起播用的是「先烘出来的 45s 头段成品」，整首补齐是往同一个文件里追加，
+   * 但正在放的那个 AVPlayer 是在 open 时就读死了长度 —— 放到头段末尾必然报 completed。
+   * 以前这条 completed 直接冒到 Dart，`ended` 分支立刻 nextTrack()：用户听到的就是
+   * 「歌唱到一半突然跳下一首」。现在这里拦下来：同一首只拦一次，拦下来就续播。
+   *
+   * 真播完（进度已经接近曲目时长）不拦，照常上报 ended 让 Dart 自动切下一首。
+   */
+  private absorbTruncatedEnd(event: Object): boolean {
+    const ev = event as PlayerEventLite;
+    if (ev.type !== 'stateChange' || ev.ended !== true) {
+      return false;
+    }
+    const snap = this.player.snapshot();
+    const d = snap.durationMs;
+    const mark = `end? pos=${Math.round(snap.positionMs)} dur=${Math.round(d)} exp=${this.trackDurationMs}` +
+      ` baked=${this.bakedPath.length > 0 ? this.baseName(this.bakedPath) : '-'}` +
+      ` playing=${this.playingPath.length > 0 ? this.baseName(this.playingPath) : '-'}` +
+      ` seq=${this.trackSeqCur}`;
+    if (this.headContinuationSeq === this.trackSeqCur) {
+      this.diag(`${mark} -> let end (already continued)`);
+      return false;
+    }
+    const expected = this.trackDurationMs;
+    if (expected <= 0) {
+      this.diag(`${mark} -> let end (no expected)`);
+      return false;
+    }
+    if (this.bakedPath.length === 0 || this.bakedPath !== this.playingPath) {
+      // 放的是原声/网络源，提前结束只可能是试听片段或源坏了，交给 Dart 处理
+      this.diag(`${mark} -> let end (not baked)`);
+      return false;
+    }
+    // 判据必须是「这份成品里真正有多少秒音频」：头段/半截补齐的文件，WAV 头里声明的
+    // 长度仍是整首，播放器会按头里的时长把位置凑到结尾，只看位置会误判成「真播完」。
+    const realDur: number = this.wavDurationMs(this.playingPath);
+    if (realDur <= 0) {
+      this.diag(`${mark} -> let end (unknown real dur)`);
+      return false;
+    }
+    if (realDur >= expected - 5000) {
+      this.diag(`${mark} real=${realDur} -> let end (real end)`);
+      return false;
+    }
+    this.headContinuationSeq = this.trackSeqCur;
+    this.continuingHead = true;
+    this.diag(`${mark} -> continue`);
+    this.continueHeadPlayback().catch((e: Object) => {
+      this.continuingHead = false;
+      hilog.warn(0x0D00, TAG, 'head continue threw');
+    });
+    return true;
+  }
+
+  /**
+   * 头段放到头 → 把整首补完，再从当前位置重载同一份成品接着放。
+   * 这一步是「每首歌都必须完播」的兜底：补不上（低电/解码失败）就退回原声从同位置续播，
+   * 宁可这一首没音效，也不能半路跳到下一首。
+   */
+  private async continueHeadPlayback(): Promise<void> {
+    const snap = this.player.snapshot();
+    const dst = this.bakedPath;
+    // 播放器可能把头里声明的时长当成了结尾（位置直接凑到整首末尾）：
+    // 真正的续播点必须是「这份文件里音频真正结束的地方」。
+    const realDur = this.wavDurationMs(this.playingPath);
+    let pos = snap.positionMs;
+    if (realDur > 0 && pos > realDur - 200) {
+      pos = Math.max(0, realDur - 500);
+    }
+    const startedAt = Date.now();
+    try {
+      if (!this.bakedCoversWhole(dst)) {
+        await this.renderRestNow();
+      }
+      if (this.bakedCoversWhole(dst)) {
+        const ok: boolean = await this.player.load(dst, {}, pos, true, this.trackSeqCur);
+        this.diag(`head continue ok=${ok ? 1 : 0} pos=${Math.round(pos)} cost=${Date.now() - startedAt}ms`);
+        if (ok) {
+          return;
+        }
+      }
+      this.diag(`head continue rest unavailable, fallback raw pos=${Math.round(pos)}`);
+      this.bakedPath = '';
+      this.playingPath = '';
+      this.pendingRestSrc = '';
+      this.pendingRestDst = '';
+      const okRaw: boolean = await this.player.load(this.srcRaw, this.lastHeaders, pos, true, this.trackSeqCur);
+      this.diag(`head continue raw ok=${okRaw ? 1 : 0}`);
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.error(0x0D00, TAG, 'head continue failed %{public}s', `${err.code}`);
+    } finally {
+      this.continuingHead = false;
+    }
+  }
+
+  /** 同步把「整首补齐」跑完（头段续播要用，绕过低电门控与延时） */
+  private async renderRestNow(): Promise<void> {
+    for (let i = 0; i < 120 && this.baking; i++) {
+      await new Promise<void>((resolve: (v: void) => void) => {
+        setTimeout(() => {
+          resolve();
+        }, 120);
+      });
+    }
+    const src = this.pendingRestSrc;
+    const dst = this.pendingRestDst;
+    if (src.length === 0 || dst.length === 0) {
+      return;
+    }
+    this.pendingRestSrc = '';
+    this.pendingRestDst = '';
+    this.baking = true;
+    const token = this.fxToken;
+    try {
+      const res: FxResult = await this.fx.renderRest(src, dst);
+      if (res.ok && token === this.fxToken) {
+        if (!this.bakedCoversWhole(dst)) {
+          this.diag(`rest continue short ${this.baseName(dst)} dur=${this.wavDurationMs(dst)} exp=${this.trackDurationMs}`);
+          this.baking = false;
+          return;
+        }
+        this.fx.markFilled(dst);
+        this.diag(`rest done -> filled (head continue) ${this.baseName(dst)}`);
+        this.fx.pruneCacheToLimit(EQ_CACHE_LIMIT_BYTES);
+      } else if (token === this.fxToken) {
+        this.diag(`rest continue failed ${res.error}`);
+      }
+    } catch (e) {
+      this.diag('rest continue threw');
+    } finally {
+      this.baking = false;
+    }
+  }
+
+  /**
+   * 淡入：切歌/自动接管时从 0 推上来，听感上不再是「啪一下开始」。
+   * 时长取设置里的过渡重叠时长（Dart 传 fadeDurationMs），关闭过渡时传 0。
+   */
+  private startFadeIn(fadeMs: number): void {
+    this.cancelFade();
+    const target = this.volumeLevel;
+    if (fadeMs <= 0 || target <= 0) {
+      this.player.setVolume(target);
+      return;
+    }
+    const steps = 10;
+    const stepMs = Math.max(25, Math.round(fadeMs / steps));
+    this.player.setVolume(0.02);
+    let done = 0;
+    this.fadeTimer = setInterval(() => {
+      done++;
+      const v = target * (done / steps);
+      this.player.setVolume(v > target ? target : v);
+      if (done >= steps) {
+        this.cancelFade();
+      }
+    }, stepMs);
+    this.diag(`fade in ${fadeMs}ms step=${stepMs}ms`);
+  }
+
+  private cancelFade(): void {
+    if (this.fadeTimer !== -1) {
+      clearInterval(this.fadeTimer);
+      this.fadeTimer = -1;
+    }
+  }
+
   private syncSession(snap: MelunePlaybackSnapshot): void {
+    const dur = this.effectiveDuration(snap.durationMs);
     if (snap.playing) {
-      this.session.updateState(true, snap.positionMs, snap.durationMs);
+      this.session.updateState(true, snap.positionMs, dur);
     } else {
-      this.session.pushPosition(snap.positionMs, snap.durationMs, false);
+      this.session.pushPosition(snap.positionMs, dur, false);
     }
     // 实况窗的「播放中 / 已暂停」辅助区和按钮文字都跟这里走
     if (this.lyricCapsule) {
@@ -1001,6 +1435,12 @@ export class MelunePlayerChannel {
     // 拿 URL 当缓存键等于永不命中，切歌就必然重渲 —— 有 cacheKey 就优先用它。
     const cacheKeyArg = this.strArg(call, 'cacheKey', '');
     this.fxCacheKey = cacheKeyArg.length > 0 ? cacheKeyArg : url;
+    // 双 Deck 过渡：切歌/自动接管时按设置里的时长淡入（'off' 时 Dart 传 0）
+    const fadeMs = this.numArg(call, 'fadeDurationMs', 0);
+    this.pendingFadeMs = fadeMs > 0 ? Math.round(fadeMs) : 0;
+    // 新的一首：头段续播的「只拦一次」配额跟着重置
+    this.headContinuationSeq = -1;
+    this.shortSrcSeq = -1;
     this.readMetadata(call);
     // 真音源进来了：冷启补的那份「上次那首」展示位置交还给播放器快照
     this.restoredPositionMs = 0;
@@ -1008,6 +1448,12 @@ export class MelunePlayerChannel {
     const headers = this.headerRecord(call);
     // 换歌：上一首的渲染任务作废，成品缓存留着（同一首再放就能直接用）
     this.trackSeqCur = trackSeq;
+    // 试听片段/截断源的「真实时长」：用它顶掉元数据时长，进度条与完播判定才对得上
+    const durationOverride = this.numArg(call, 'durationOverrideMs', 0);
+    if (durationOverride > 0) {
+      this.trackDurationMs = Math.round(durationOverride);
+      this.diag(`duration override ${this.trackDurationMs}ms (trial/short stream)`);
+    }
     this.srcRaw = url;
     this.srcLocal = this.localPathOf(url);
     this.lastHeaders = this.headerRecord(call);
@@ -1028,9 +1474,13 @@ export class MelunePlayerChannel {
     if (cached.length > 0) {
       this.bakedPath = cached;
       this.playingPath = cached;
-      this.player.load(cached, {}, startPositionMs, autoPlay, trackSeq)
-        .then((ok: boolean) => {
-          result.success(ok);
+      const loadT0 = Date.now();
+      // 成品（多半就是预热烘好的整首）命中：这里是最快的起播路径，把耗时记下来好对比
+      this.diag(`fast start via=cached dst=${this.baseName(cached)} dur=${this.wavDurationMs(cached)}`);
+      this.startDeck(cached, {}, startPositionMs, autoPlay, trackSeq, this.pendingFadeMs)
+        .then((out: StartOutcome) => {
+          this.diag(`switch ready ${Date.now() - loadT0}ms via=cached/${out.via} ok=${out.ok ? 1 : 0}`);
+          result.success(out.ok);
         })
         .catch((e: Object) => {
           hilog.error(0x0D00, TAG, 'loadAndPlay (cached) threw');
@@ -1038,20 +1488,20 @@ export class MelunePlayerChannel {
         });
       return;
     }
-    // 上一首播放期间已经把这首的源下好、头段烘好：直接以成品起播，
-    // 既不「先干声再换源」，也不用现场等 300~1700ms 的头段渲染。
+    // 上一首播放期间已经把这首的整首成品烘好：直接以成品起播，一次 load 就出声，
+    // 既不「先干声再换源」，也不用现场等头段渲染，切歌才够快。
     const pref = this.prefetchFor(this.fxCacheKey, startPositionMs);
     if (fxOn && pref !== undefined) {
       this.bakedPath = pref.dst;
       this.playingPath = pref.dst;
-      this.pendingRestSrc = pref.src;
-      this.pendingRestDst = pref.dst;
-      this.diag(`fast start via=prefetch dst=${this.baseName(pref.dst)}`);
-      // 预热的只有头段：起播稳下来就把整首补齐，否则下次冷启点卡还是一样得重烘
-      this.flushPendingRest(2500);
-      this.player.load(pref.dst, {}, startPositionMs, autoPlay, trackSeq)
-        .then((ok: boolean) => {
-          result.success(ok);
+      this.pendingRestSrc = '';
+      this.pendingRestDst = '';
+      const loadT0 = Date.now();
+      this.diag(`fast start via=prefetch dst=${this.baseName(pref.dst)} dur=${this.wavDurationMs(pref.dst)}`);
+      this.startDeck(pref.dst, {}, startPositionMs, autoPlay, trackSeq, this.pendingFadeMs)
+        .then((out: StartOutcome) => {
+          this.diag(`switch ready ${Date.now() - loadT0}ms via=prefetch/${out.via} ok=${out.ok ? 1 : 0}`);
+          result.success(out.ok);
         })
         .catch((e: Object) => {
           hilog.error(0x0D00, TAG, 'loadAndPlay (prefetch) threw');
@@ -1068,9 +1518,10 @@ export class MelunePlayerChannel {
       this.prebakeThenPlay(url, headers, startPositionMs, autoPlay, trackSeq, result);
       return;
     }
-    this.player.load(url, headers, startPositionMs, autoPlay, trackSeq)
-      .then((ok: boolean) => {
-        result.success(ok);
+    // 原声直连（音效关着）：同样走 startDeck，能在响的时候才有真重叠
+    this.startDeck(url, headers, startPositionMs, autoPlay, trackSeq, this.pendingFadeMs)
+      .then((out: StartOutcome) => {
+        result.success(out.ok);
       })
       .catch((e: Object) => {
         hilog.error(0x0D00, TAG, 'loadAndPlay threw');
@@ -1096,6 +1547,16 @@ export class MelunePlayerChannel {
       if (src.length === 0) {
         throw new Error('source not localizable');
       }
+      const srcBytes: number = this.fileSize(src);
+      if (this.fxSrcTooSmall(srcBytes)) {
+        // 源本身就短于整首（试听片段 / 半截下载）：烘出来的成品也只有那么长，
+        // 播到那儿必然「没唱完就跳下一首」。宁可这一首先没音效，也要让它整首放完。
+        this.shortSrcSeq = trackSeq;
+        this.diag(`prebake skip short src ${srcBytes}B exp=${this.trackDurationMs}ms seq=${trackSeq} -> play raw`);
+        this.srcLocal = '';
+        this.fx.removeQuiet(dst);
+        throw new Error('source shorter than track');
+      }
       const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, startPositionMs, 45000, this.trackDurationMs);
       if (token !== this.fxToken) {
         result.success(false);
@@ -1111,8 +1572,11 @@ export class MelunePlayerChannel {
       this.playingPath = dst;
       this.pendingRestSrc = src;
       this.pendingRestDst = dst;
-      const ok = await this.player.load(dst, {}, startPositionMs, autoPlay, trackSeq);
+      // 现场渲头段这几秒里旧曲还在响：这里也走 startDeck，能重叠就做真重叠，别再硬切
+      const out = await this.startDeck(dst, {}, startPositionMs, autoPlay, trackSeq, this.pendingFadeMs);
+      const ok = out.ok;
       result.success(ok);
+      this.diag(`prebake play ready via=${out.via} ok=${ok ? 1 : 0} src=${this.baseName(dst)}`);
       this.emitEqState(true, false, '');
       // 起播稳下来就把整首补齐（只写缓存不换源），下次冷启/再放直接命中成品
       if (ok) {
@@ -1132,7 +1596,7 @@ export class MelunePlayerChannel {
         .then((ok: boolean) => {
           result.success(ok);
           // 退回原声也别放弃：流稳住后再渲头段进缓存，下次这首就能直接以成品起播
-          if (ok) {
+          if (ok && this.shortSrcSeq !== trackSeq) {
             // 这一首现在是「干的」：渲完头段就自动补换一次，别让音效一直失效到用户手动重选
             this.fallbackDrySeq = trackSeq;
             this.scheduleBake(false, 4000);
@@ -1199,7 +1663,16 @@ export class MelunePlayerChannel {
     }
     try {
       const path = this.fx.cachePath(this.fx.cacheNameFor(cacheKey));
-      return this.fx.isFilled(path) ? path : '';
+      if (!this.fx.isFilled(path)) {
+        return '';
+      }
+      // .full 戳也会骗人：老版本把「头段 + 一点补齐」的短文件也标成 filled 过，
+      // 拿这种起播就是「只听得到 60s 就跳下一首」。这里按 WAV 实际时长再验一遍。
+      if (!this.bakedCoversWhole(path)) {
+        this.diag(`cache short ${this.baseName(path)} dur=${this.wavDurationMs(path)} exp=${this.trackDurationMs} -> rebake`);
+        return '';
+      }
+      return path;
     } catch (e) {
       return '';
     }
@@ -1250,6 +1723,9 @@ export class MelunePlayerChannel {
   }
 
   private schedulePrefetch(delayMs: number): void {
+    if (!this.prefetchUpcomingEnabled) {
+      return;
+    }
     setTimeout(() => {
       this.runPrefetch().catch((e: Object) => {
         hilog.warn(0x0D00, TAG, 'prefetch threw');
@@ -1258,11 +1734,14 @@ export class MelunePlayerChannel {
   }
 
   /**
-   * 下一首（以及第二首）预热：把本地源下好、头段（前 45s）先烘到成品缓存里。
-   * 全程只写缓存和索引表，不碰当前播放的 srcLocal / fxCacheKey / bakedPath。
-   * 两首串行做：先保证真正的下一首就位，再做后面那首——连点两次「下一首」也能立刻出声。
+   * 下一首预加载：把本地源下好，并把**整首**成品烘进缓存（r140 起不再只烘 45s 头段），
+   * 这样切歌命中成品就是一次 load 直接出声。
+   * 整首渲染很吃 CPU，所以只做真正的下一首；做完就停，等切歌后再按新的 upcoming 排。
    */
   private async runPrefetch(): Promise<void> {
+    if (!this.prefetchUpcomingEnabled) {
+      return;
+    }
     if (this.prefetchingUpcoming || !this.fxReady || !this.fx.isActive() || this.upcoming.length === 0) {
       return;
     }
@@ -1285,6 +1764,8 @@ export class MelunePlayerChannel {
           this.prepared.splice(0, this.prepared.length - 1);
         }
         await this.prefetchOne(item);
+        // 只烘「下一首」：第二首等这首真正播起来再排，避免起播期整首渲染抢 CPU
+        break;
       }
     } finally {
       this.prefetchingUpcoming = false;
@@ -1310,14 +1791,14 @@ export class MelunePlayerChannel {
     }
   }
 
-  /** 一次预热尝试：源（优先复用索引）→ 45s 头段成品；返回 true = 不用再试 */
+  /** 一次预热尝试：源（优先复用索引）→ 头段 + 整首补齐；返回 true = 不用再试 */
   private async prefetchAttempt(item: UpcomingTrack, token: number): Promise<boolean> {
     let dst = '';
     try {
       dst = this.fx.cachePath(this.fx.cacheNameFor(item.cacheKey));
-      if (this.fx.isFilled(dst)) {
-        this.prepared.push({ key: item.cacheKey, dst: dst, src: this.findCachedFxSrc(item.cacheKey) } as PreparedBake);
-        this.diag(`prefetch hit filled ${this.baseName(dst)}`);
+      if (this.fx.isFilled(dst) && this.coversWholeFor(dst, item.durationMs)) {
+        this.prepared.push({ key: item.cacheKey, dst: dst, src: '', durationMs: item.durationMs } as PreparedBake);
+        this.diag(`prefetch hit filled ${this.baseName(dst)} dur=${this.wavDurationMs(dst)}`);
         return true;
       }
     } catch (e) {
@@ -1337,6 +1818,12 @@ export class MelunePlayerChannel {
       if (token !== this.fxToken) {
         return true;
       }
+      // 源短于整首（试听/半截下载）就别烘：成品必然短，切过去就是「没播完跳下一首」
+      const srcBytes: number = this.fileSize(src);
+      if (item.durationMs > 0 && srcBytes > 0 && srcBytes < Math.round(item.durationMs / 1000 * 8000)) {
+        this.diag(`prefetch skip short src ${srcBytes}B exp=${item.durationMs}ms`);
+        return true;
+      }
       this.rememberFxSrc(item.cacheKey, src);
       const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, 0, 45000, item.durationMs);
       if (token !== this.fxToken) {
@@ -1345,8 +1832,21 @@ export class MelunePlayerChannel {
       if (!res.ok) {
         throw new Error(res.error);
       }
-      this.prepared.push({ key: item.cacheKey, dst: dst, src: src } as PreparedBake);
-      this.diag(`prefetch ok ${Date.now() - startedAt}ms key=${item.cacheKey} dst=${this.baseName(dst)} n=${this.prepared.length}`);
+      // 只烘 45s 头段是不够的：切歌若只拿到这份短文件，放完必然提前结束。
+      // 这里直接把整首补齐，切歌才是「命中整首成品 → 一次 load 直接出声」。
+      const fill: FxResult = await this.fx.renderRest(src, dst);
+      if (token !== this.fxToken) {
+        return true;
+      }
+      if (!fill.ok || !this.coversWholeFor(dst, item.durationMs)) {
+        this.diag(`prefetch fill short ok=${fill.ok ? 1 : 0} dur=${this.wavDurationMs(dst)} exp=${item.durationMs}`);
+        this.fx.removeQuiet(dst);
+        return true;
+      }
+      this.fx.markFilled(dst);
+      this.prepared.push({ key: item.cacheKey, dst: dst, src: src, durationMs: item.durationMs } as PreparedBake);
+      this.diag(`prefetch whole ok ${Date.now() - startedAt}ms key=${item.cacheKey} ` +
+        `dst=${this.baseName(dst)} dur=${this.wavDurationMs(dst)}`);
       return true;
     } catch (e) {
       const err = e as BusinessError;
@@ -1396,6 +1896,9 @@ export class MelunePlayerChannel {
    * 头段是从 0 开始烘的，所以只允许「从头起播」用。命中后从表里摘掉，不重复用。
    */
   private prefetchFor(cacheKey: string, startPositionMs: number): PreparedBake | undefined {
+    if (!this.prefetchUpcomingEnabled) {
+      return undefined;
+    }
     if (startPositionMs > 800) {
       return undefined;
     }
@@ -1409,6 +1912,11 @@ export class MelunePlayerChannel {
         return undefined;
       }
       fileIo.accessSync(hit.dst);
+      // 兜底复核：文件里必须真的有整首音频，短一点都不许拿来起播
+      if (!this.coversWholeFor(hit.dst, hit.durationMs)) {
+        this.diag(`prefetch hit rejected dur=${this.wavDurationMs(hit.dst)} exp=${hit.durationMs}`);
+        return undefined;
+      }
     } catch (e) {
       return undefined;
     }
@@ -1544,6 +2052,14 @@ export class MelunePlayerChannel {
         hilog.warn(0x0D00, TAG, 'eq: source not localizable');
         return;
       }
+      // 源短于整首（试听片段/半截下载）：这一首只能原声放完，不许烘出头段顶上去
+      const srcBytes: number = this.fileSize(src);
+      if (this.fxSrcTooSmall(srcBytes) || this.shortSrcSeq === this.trackSeqCur) {
+        this.shortSrcSeq = this.trackSeqCur;
+        this.diag(`bake skip short src ${srcBytes}B exp=${this.trackDurationMs}ms -> keep raw`);
+        this.srcLocal = '';
+        return;
+      }
       // 45 秒头段足够盖住整首补齐的等待（三分钟的歌实测 20~40 秒补完）
       const res: BakeOutcome = await this.fx.bakeHeadFor(src, dst, snap.positionMs, 45000, snap.durationMs);
       if (token !== this.fxToken) {
@@ -1636,7 +2152,16 @@ export class MelunePlayerChannel {
     const token = this.fxToken;
     this.baking = true;
     this.fx.renderRest(src, dst).then((res: FxResult) => {
+      this.diag(`rest res ok=${res.ok ? 1 : 0} err=${res.error} frames=${res.fromFrame}-${res.toFrame}/${res.totalFrames}` +
+        ` dstDur=${this.wavDurationMs(dst)} bytes=${this.fileSize(dst)}`);
       if (token === this.fxToken && res.ok) {
+        if (!this.bakedCoversWhole(dst)) {
+          // 补齐只写出一小截（起播位置不为 0 时最容易出现）：别盖 .full 戳，
+          // 否则下次拿它起播又是「放一半跳下一首」。
+          this.diag(`rest short ${this.baseName(dst)} dur=${this.wavDurationMs(dst)} exp=${this.trackDurationMs}`);
+          this.baking = false;
+          return;
+        }
         this.fx.markFilled(dst);
         hilog.info(0x0D00, TAG, `eq rest done -> cache filled ${dst}`);
         this.fx.pruneCacheToLimit(EQ_CACHE_LIMIT_BYTES);
@@ -1860,7 +2385,11 @@ export class MelunePlayerChannel {
         return;
       }
       case 'setVolume': {
-        this.player.setVolume(this.numArg(call, 'volume', 1));
+        // 记下目标音量：淡入要往这个值推，用户手动调音量时立刻收掉淡入曲线
+        this.volumeLevel = this.numArg(call, 'volume', 1);
+        this.cancelFade();
+        this.pendingFadeMs = 0;
+        this.player.setVolume(this.volumeLevel);
         result.success(true);
         return;
       }
@@ -1959,6 +2488,14 @@ export class MelunePlayerChannel {
         result.success(true);
         return;
       case 'syncUpcomingTracks': {
+        if (!this.prefetchUpcomingEnabled) {
+          // 预热已下线：不排任何后台任务，也不留 prepared，免得切歌再命中「只有头段」的成品
+          this.upcoming = [];
+          this.prepared = [];
+          this.diag('upcoming off (prefetch disabled)');
+          result.success(true);
+          return;
+        }
         this.upcoming = this.parseUpcoming(call);
         this.diag(`upcoming n=${this.upcoming.length} first=${this.upcoming.length > 0 ? this.upcoming[0].cacheKey : '-'}`);
         // 起播后 3s 再动：先把这一首播出声，别跟起播抢 CPU 和带宽
@@ -2220,6 +2757,11 @@ export class MelunePlayerChannel {
     }
     await this.liveView.stop();
     await this.player.release();
+    if (this.xfTimer !== -1) {
+      clearInterval(this.xfTimer);
+      this.xfTimer = -1;
+    }
+    await this.playerB.release();
     await this.session.release();
   }
 }

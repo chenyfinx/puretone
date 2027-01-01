@@ -1,11 +1,9 @@
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/widgets.dart';
 import 'package:melune_v3/services/lx/lx_source_manager.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/state/melune_app_state.dart';
 import 'package:melune_v3/ui/apple/apple_glass_kit.dart';
 import 'package:melune_v3/ui/sheets/custom_audio_source_sheet.dart';
-import 'package:prism_ui/prism_ui.dart';
 
 /// 「自定义音源」入口：整块能力只保留这一行，点进去是洛雪脚本 + 多音源顺位同一个面板。
 ///

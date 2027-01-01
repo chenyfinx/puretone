@@ -22,6 +22,8 @@ export interface MeluneStateChange {
   isPlaying: boolean;
   isBuffering: boolean;
   ended: boolean;
+  /** 哪一路 deck 的事件：双 deck 交叉淡化时旧 deck 还在响，通道层要按它把旧曲事件丢掉 */
+  trackSeq: number;
 }
 
 /** 播放器当前对外状态，供 AVSession 同步。 */
@@ -103,7 +105,8 @@ export class MeluneAudioPlayer {
       type: 'stateChange',
       isPlaying: this.playing,
       isBuffering: this.buffering,
-      ended: ended
+      ended: ended,
+      trackSeq: this.seq
     };
     this.emitEvent(ev);
   }

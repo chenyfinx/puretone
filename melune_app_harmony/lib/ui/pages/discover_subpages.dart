@@ -169,12 +169,6 @@ class _RankingsListPageState extends State<RankingsListPage> {
     final allCharts = _platform == 'kugou'
         ? (app.rankCharts.isNotEmpty ? app.rankCharts : _fetched)
         : (_fetched.isNotEmpty ? _fetched : (_byPlatform[_platform] ?? const []));
-    final platformLabel = MeluneChartService.platforms
-        .firstWhere(
-          (p) => p.id == _platform,
-          orElse: () => const ChartPlatform('kugou', '酷狗'),
-        )
-        .label;
 
     final visibleCharts = _activeZone == '全部'
         ? allCharts
@@ -235,7 +229,8 @@ class _RankingsListPageState extends State<RankingsListPage> {
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              '${platformLabel}官方榜 · 共 ${allCharts.length} 个榜单',
+                              // 副标题对齐上游 beta8 原文案，别让人一眼看出这页被改过
+                              '实时更新 · 共 ${allCharts.length} 个官方榜单',
                               style: TextStyle(
                                 fontSize: 13,
                                 color: ApplePalette.secondaryLabel(context),

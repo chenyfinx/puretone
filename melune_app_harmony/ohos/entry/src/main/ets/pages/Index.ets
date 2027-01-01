@@ -13,6 +13,8 @@ const EVENT_BACK_PRESS = 'EVENT_BACK_PRESS'
 struct Index {
   private context = getContext(this) as common.UIAbilityContext
   @LocalStorageLink('viewId') viewId: string = "";
+  /** 回前台时由 EntryAbility 递增：换 if 分支把 FlutterPage 重挂一次，逼 XComponent 重建 surface */
+  @StorageLink('flutterSurfaceEpoch') surfaceEpoch: number = 0;
   /** 洛雪/插件 .js 的隐藏 JS 沙箱：1vp 大小、几乎全透明，只负责跑脚本 */
   private lxController: webview.WebviewController = new webview.WebviewController();
   private lxRuntime: MeluneLxRuntime = MeluneLxRuntime.instance();
@@ -23,7 +25,11 @@ struct Index {
   build() {
     Stack() {
       Column() {
-        FlutterPage({ viewId: this.viewId })
+        if (this.surfaceEpoch % 2 === 0) {
+          FlutterPage({ viewId: this.viewId })
+        } else {
+          FlutterPage({ viewId: this.viewId })
+        }
       }
 
       Web({ src: 'resource://rawfile/lx_host.html', controller: this.lxController })

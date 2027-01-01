@@ -70,6 +70,23 @@ class MeluneNativePlayer {
     }
   }
 
+  /// 成品缓存 / 预热的稳定身份：本曲自带酷狗 hash 优先，跨平台曲目用调用方补进来的
+  /// 同名匹配 hash（见 [MeluneAppState._nativeHashHint]）。空串表示没有可用身份。
+  static String _stableHash(Song song, String hashHint) {
+    if (song.hash.isNotEmpty) return song.hash;
+    if (song.isLiveStream) return '';
+    return hashHint;
+  }
+
+  /// 交给原生的 cacheKey：`kg_<hash>`（酷狗系 / 同名匹配）或 `pl_<id>`（插件音源）。
+  /// 拿不到稳定身份时返回 null，原生会退回用播放地址做键（地址带签名，等于永不命中）。
+  static String? _cacheKeyFor(Song song, String hashHint) {
+    final stable = _stableHash(song, hashHint);
+    if (stable.isNotEmpty && !song.isLiveStream) return 'kg_${stable.toLowerCase()}';
+    if (song.isPluginSource) return 'pl_${song.id}';
+    return null;
+  }
+
   Future<bool> loadAndPlay({
     required String url,
     required Song song,
@@ -78,6 +95,9 @@ class MeluneNativePlayer {
     int startPositionMs = 0,
     bool autoPlay = true,
     Map<String, String>? headers,
+    String hashHint = '',
+    /// 试听片段这类「地址里的音频比曲目短」的情况：用真实音频时长顶掉元数据时长
+    int durationOverrideMs = 0,
   }) async {
     final mergedHeaders = <String, String>{
       ...?song.streamHeaders,
@@ -98,9 +118,10 @@ class MeluneNativePlayer {
       'trackSeq': trackSeq,
       'queueIndex': queueIndex,
       'startPositionMs': startPositionMs,
-      'cacheKey': song.hash.isNotEmpty && !song.isLiveStream ? 'kg_${song.hash.toLowerCase()}' : null,
+      if (durationOverrideMs > 0) 'durationOverrideMs': durationOverrideMs,
+      'cacheKey': _cacheKeyFor(song, hashHint),
       'songId': song.id,
-      'hash': song.hash,
+      'hash': _stableHash(song, hashHint),
       'albumId': song.albumId ?? '',
       'mixSongId': song.mixSongId ?? 0,
       if (mergedHeaders.isNotEmpty) 'headers': mergedHeaders,
@@ -123,6 +144,9 @@ class MeluneNativePlayer {
     int fadeDurationMs = 950,
     bool autoPlay = true,
     Map<String, String>? headers,
+    String hashHint = '',
+    /// 试听片段/截断源：用真实音频时长顶掉元数据时长，进度条才不会在片段末尾突然跳满
+    int durationOverrideMs = 0,
   }) async {
     final mergedHeaders = <String, String>{
       ...?song.streamHeaders,
@@ -142,10 +166,13 @@ class MeluneNativePlayer {
       'autoPlay': autoPlay,
       'trackSeq': trackSeq,
       'queueIndex': queueIndex,
-      'fadeDurationMs': fadeDurationMs.clamp(350, 5000),
-      'cacheKey': song.hash.isNotEmpty && !song.isLiveStream ? 'kg_${song.hash.toLowerCase()}' : null,
+      // 上限必须放到 6500：设置里最高档是 6.0 秒，之前 clamp 到 5000，
+      // 选 4.0s/6.0s 都被压成 5s 或被下面 Dart 钳位，看着像「设置没生效」
+      'fadeDurationMs': fadeDurationMs.clamp(150, 6500),
+      if (durationOverrideMs > 0) 'durationOverrideMs': durationOverrideMs,
+      'cacheKey': _cacheKeyFor(song, hashHint),
       'songId': song.id,
-      'hash': song.hash,
+      'hash': _stableHash(song, hashHint),
       'albumId': song.albumId ?? '',
       'mixSongId': song.mixSongId ?? 0,
       if (mergedHeaders.isNotEmpty) 'headers': mergedHeaders,

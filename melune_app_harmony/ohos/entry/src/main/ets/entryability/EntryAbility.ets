@@ -27,6 +27,8 @@ export default class EntryAbility extends FlutterAbility {
    * flushCardIntent 会先把它清空，等 onWindowStageCreate 时就读不到意图了（之前最小化一直没生效就是这个）。
    */
   private cardLaunchNeedsMinimize: boolean = false;
+  /** 退到后台的时刻（ms）：用来判断「离开多久再回来要重建 Flutter 画面」 */
+  private backgroundedAt: number = 0;
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     super.onWindowStageCreate(windowStage);
@@ -190,6 +192,34 @@ export default class EntryAbility extends FlutterAbility {
     }
     if (open) {
       channel.requestOpenNowPlaying();
+    }
+  }
+
+  onBackground(): void {
+    this.backgroundedAt = Date.now();
+    super.onBackground();
+  }
+
+  /**
+   * 回到前台：引擎在 Inactive -> Resumed 时会做一次 GpuReclaim，但旧的 XComponent surface
+   * 已经失效、不会自动重建，于是回到 App 只有一整屏纯黑（Dart 控件树还在，但怎么点都没反应）。
+   * 这里把承载 Flutter 的 XComponent 强制重建一次（换 if 分支重挂 FlutterPage），
+   * 让引擎重新 nativeSetWindow 到新 surface 上。
+   */
+  onForeground(): void {
+    super.onForeground();
+    const away: number = this.backgroundedAt > 0 ? Date.now() - this.backgroundedAt : 0;
+    this.backgroundedAt = 0;
+    if (away < 1500) {
+      return;
+    }
+    try {
+      const storage = LocalStorage.getShared();
+      storage.setOrCreate<number>('flutterSurfaceEpoch', Date.now());
+      hilog.info(0x0D00, TAG, 'resume after %{public}d ms -> rebuild flutter surface', away);
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(0x0D00, TAG, 'surface rebuild failed %{public}d', err.code);
     }
   }
 

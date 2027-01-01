@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:melune_v3/services/native/native_bridges.dart';
 import 'package:melune_v3/services/storage/atomic_file_store.dart';
 import 'package:melune_v3/services/storage/melune_debug_log.dart';
@@ -180,7 +179,7 @@ class MeluneImageCache {
       lastError ??= e;
       meluneImageLog('[MELUNE v3] img via native err ${url.hashCode} $e');
     }
-    _noteError(url, lastError ?? 'unknown');
+    _noteError(url, lastError);
     throw HttpException('image fetch failed: $lastError', uri: Uri.tryParse(url));
   }
 

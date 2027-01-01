@@ -800,10 +800,31 @@ class AppleGlassSegmentBar<T> extends StatelessWidget {
     if (!onArtwork) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
-        child: SegmentedControl<T>(
-          value: value,
-          segments: segments,
-          onChanged: onChanged,
+        child: Stack(
+          children: [
+            SegmentedControl<T>(
+              value: value,
+              segments: segments,
+              onChanged: onChanged,
+            ),
+            // prism 的分段控件只认「抓住滑块横向拖」，点别的段毫无反应 ——
+            // 设置里的「过渡重叠时长」「暂停淡入」点不动就是这个。
+            // 叠一层等分的透明点击区：点哪段选哪段，横向拖动仍然透给下面的控件。
+            if (segments.length > 1)
+              Positioned.fill(
+                child: Row(
+                  children: [
+                    for (final (option, _) in segments)
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: option == value ? null : () => onChanged(option),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+          ],
         ),
       );
     }
